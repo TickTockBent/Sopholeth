@@ -956,8 +956,15 @@ func (s *HTTPServer) bindWSConnection(conn *ws.Connection) {
 		}
 		// Dispatch any subsequent gossip frame into the cluster handler.
 		// Recording the ACK route happens for PUTs so the substrate can
-		// reverse-route ACKs back through this pipe.
+		// reverse-route ACKs back through this pipe. A cross-enclave child
+		// shares topology only; its PUT and ACK frames are dropped here,
+		// whatever envelope carried them (#173).
 		conn.OnMessage(func(gmsg *gossip.Message) {
+			if !s.treeManager.AcceptFromChild(conn, gmsg.Type) {
+				logging.Debug("WS gossip handler: dropped %s from %s child %s (substrate enclave %s)",
+					gmsg.Type, conn.RemoteEnclave(), conn.RemoteNodeID(), s.clusterNode.Enclave())
+				return
+			}
 			if gmsg.Type == gossip.MessageTypePut {
 				s.treeManager.RecordAckRoute(gmsg.MessageID, conn, s.clusterNode.WriteTimeout())
 			}
