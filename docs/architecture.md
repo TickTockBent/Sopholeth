@@ -199,6 +199,27 @@ when two nodes remain below their desired peer count. Upgrade participating
 nodes together: older builds do not understand `SYNC_REQUEST`, and their legacy
 `SYNC` messages are accepted as announcements without a peer-list response.
 
+### Peer health
+
+Every 30 seconds a node sends each peer a `PING` addressed to that peer's ID.
+The peer answers with a `PONG` whose `in_reply_to` names the `PING`. A health
+check passes only when that matching `PONG` arrives before the next round. A
+`PING` that cannot be sent, or that goes unanswered, is one failure, and three
+consecutive failures evict the peer. A node rejects any message whose `to`
+names a different ID, so a process that restarted under a new ID, or a node
+advertising someone else's address, cannot answer for the old record. An ACK
+addressed elsewhere is never counted; a substrate may still relay it to the
+attached transient it names.
+
+A matched `PONG` shows which ID answers at that address. Any other ID in the
+peer table with the same address is stale, usually the ID the same process
+had before a restart, and is retired at once
+(`gossip_peer_retirements_total`). This identifies the protocol handle at an
+address, not the operator; joining stays open. Give long-running nodes a fixed
+`NODE_ID` and a reachable `NODE_ADDRESS` or `NODE_HTTP_ORIGIN` (see
+[configuration](configuration.md)). Upgrade nodes together: an older peer
+does not echo `in_reply_to`, so a newer node evicts it after three rounds.
+
 Private deployments supply manual HTTP seed addresses. Public discovery uses
 a compiled public TUF bundle to verify an HTTPS bootstrap directory and
 connect to its authenticated HTTPS origins. Runtime expiry withdraws official

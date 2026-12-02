@@ -2,6 +2,7 @@ package gossip
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -23,6 +24,9 @@ type clusterMetrics struct {
 	peerEvictions prometheus.Counter
 	peerJoins     prometheus.Counter
 	pingFailures  prometheus.Counter
+	// peerRetirements counts peers removed because another ID answered a
+	// matched PONG at the same address (#213).
+	peerRetirements prometheus.Counter
 	// dedupCapacityEvictions counts unexpired message IDs dropped because the
 	// dedup cache was full. A rising count means the duplicate window is
 	// shorter than seenMessageTTL under the current message rate.
@@ -51,14 +55,18 @@ func newClusterMetrics() *clusterMetrics {
 			}),
 			pingFailures: prometheus.NewCounter(prometheus.CounterOpts{
 				Name: "gossip_ping_failures_total",
-				Help: "Total number of failed ping attempts to peers",
+				Help: "Total number of failed health checks: PINGs that could not be sent or got no matching PONG",
+			}),
+			peerRetirements: prometheus.NewCounter(prometheus.CounterOpts{
+				Name: "gossip_peer_retirements_total",
+				Help: "Total number of peer IDs retired because a different ID answered a matched PONG at the same address",
 			}),
 			dedupCapacityEvictions: prometheus.NewCounter(prometheus.CounterOpts{
 				Name: "gossip_dedup_capacity_evictions_total",
 				Help: "Total number of unexpired message IDs dropped from the full dedup cache to make room for newer ones",
 			}),
 		}
-		prometheus.MustRegister(sharedMetrics.peersActive, sharedMetrics.peerEvictions, sharedMetrics.peerJoins, sharedMetrics.pingFailures, sharedMetrics.dedupCapacityEvictions)
+		prometheus.MustRegister(sharedMetrics.peersActive, sharedMetrics.peerEvictions, sharedMetrics.peerJoins, sharedMetrics.pingFailures, sharedMetrics.peerRetirements, sharedMetrics.dedupCapacityEvictions)
 	})
 	return sharedMetrics
 }
@@ -100,8 +108,26 @@ type Message struct {
 	// originator, the received value plus one on each forward. A node stops
 	// forwarding at MaxForwardHops (#152).
 	Hops int `json:"hops,omitempty"`
+	// InReplyTo is set on a PONG to the MessageID of the PING it answers, so
+	// the pinger can match the reply to its outstanding probe (#213).
+	InReplyTo string `json:"in_reply_to,omitempty"`
 	// Peer information for discovery and liveness messages.
 	NodeInfo *Node `json:"node_info,omitempty"`
+}
+
+// ErrWrongRecipient is returned for a message whose To names a different
+// node. It usually means the sender's peer table holds a stale ID for this
+// address, such as the ID this process had before a restart (#213).
+var ErrWrongRecipient = errors.New("message addressed to a different node")
+
+// ErrUnmatchedPong is returned for a PONG that does not answer this node's
+// outstanding PING to that sender.
+var ErrUnmatchedPong = errors.New("PONG does not answer an outstanding PING")
+
+// AddressedElsewhere reports whether msg names a recipient other than localID.
+// A message without To is addressed to whoever receives it.
+func AddressedElsewhere(msg *Message, localID NodeID) bool {
+	return msg.To != "" && msg.To != localID
 }
 
 type MessageType string
@@ -120,6 +146,10 @@ const (
 // a peer is evicted from the peer list. With a 30-second ping interval this
 // means a peer is removed after ~90 seconds of unreachability. Evicted peers
 // rejoin automatically if they come back online and re-bootstrap.
+//
+// A health check passes only when the peer answers with a PONG that names
+// the PING's MessageID (#213). A PING that was delivered but not answered by
+// the next round counts as a failure, as does a PING that could not be sent.
 const MaxPingFailures = 3
 
 // FanoutThreshold is the enclave peer count above which gossip switches from
@@ -154,6 +184,7 @@ type Protocol struct {
 	localNode         *Node
 	peers             map[NodeID]*Node
 	peerFailures      map[NodeID]int         // consecutive ping failures per peer
+	pendingProbes     map[NodeID]string      // MessageID of the unanswered PING per peer
 	rootBindings      map[NodeID]PeerBinding // last verified root routes, independent of role expiry
 	peersMutex        sync.RWMutex
 	replicationFactor int
@@ -199,6 +230,7 @@ func NewProtocol(localNode *Node, replicationFactor int, clusterSecret string) *
 		localNode:         localNode,
 		peers:             make(map[NodeID]*Node),
 		peerFailures:      make(map[NodeID]int),
+		pendingProbes:     make(map[NodeID]string),
 		replicationFactor: replicationFactor,
 		quorumSize:        quorumSize,
 		clusterSecret:     clusterSecret,
@@ -312,6 +344,7 @@ func (p *Protocol) addPeer(node *Node) bool {
 	}
 	p.peers[node.ID] = &copy
 	delete(p.peerFailures, node.ID) // reset failure counter on (re-)add
+	delete(p.pendingProbes, node.ID)
 	peerCount := len(p.peers)
 	p.peersMutex.Unlock()
 
@@ -326,6 +359,7 @@ func (p *Protocol) removePeer(nodeID NodeID) {
 	p.peersMutex.Lock()
 	delete(p.peers, nodeID)
 	delete(p.peerFailures, nodeID)
+	delete(p.pendingProbes, nodeID)
 	// Under peersMutex so no message can be queued for a peer that is gone.
 	p.dispatcher.removePeer(nodeID)
 	peerCount := len(p.peers)
@@ -348,6 +382,11 @@ func (p *Protocol) getPeers() []*Node {
 }
 
 func (p *Protocol) handleMessage(msg *Message) error {
+	// An ACK addressed elsewhere may be relayed to an attached transient
+	// child, so the application handler decides; it never counts one.
+	if msg.Type != MessageTypeAck && AddressedElsewhere(msg, p.localNode.ID) {
+		return fmt.Errorf("%w: %s for %s received by %s", ErrWrongRecipient, msg.Type, msg.To, p.localNode.ID)
+	}
 	// Handle protocol-level messages first
 	switch msg.Type {
 	case MessageTypePing:
@@ -371,6 +410,11 @@ func (p *Protocol) handleMessage(msg *Message) error {
 	return nil
 }
 
+// handlePing answers a PING with a PONG that names it in InReplyTo. A PING
+// addressed to another ID never reaches here (handleMessage rejects it), so
+// answering proves to the pinger that this ID is the one at the address it
+// pinged. A sender missing from the peer table gets no PONG: there is no
+// route to send one on.
 func (p *Protocol) handlePing(msg *Message) error {
 	pong := &Message{
 		Type:      MessageTypePong,
@@ -378,6 +422,7 @@ func (p *Protocol) handlePing(msg *Message) error {
 		To:        msg.From,
 		Timestamp: time.Now(),
 		MessageID: NewMessageID(),
+		InReplyTo: msg.MessageID,
 		NodeInfo:  p.localNode, // Include our identity and enclave membership
 	}
 
@@ -391,14 +436,48 @@ func (p *Protocol) handlePing(msg *Message) error {
 	return nil
 }
 
+// handlePong clears a peer's failures only when the PONG answers the PING
+// outstanding for that peer (#213). An unsolicited, stale or uncorrelated
+// PONG changes nothing.
+//
+// A matched PONG proves which ID answers at the peer's address, so any other
+// ID in the peer table with the same address is stale (typically the ID the
+// same process had before a restart) and is retired. This establishes which
+// protocol handle answered, not who operates it; joining stays open.
 func (p *Protocol) handlePong(msg *Message) error {
 	if msg.NodeInfo != nil && msg.NodeInfo.ID != msg.From {
 		return fmt.Errorf("PONG node ID does not match sender")
 	}
 	p.peersMutex.Lock()
-	// PONG is only a liveness hint. It cannot update routing or enclave data.
+	probeID, outstanding := p.pendingProbes[msg.From]
+	peer := p.peers[msg.From]
+	if !outstanding || peer == nil || msg.InReplyTo == "" || msg.InReplyTo != probeID {
+		p.peersMutex.Unlock()
+		return fmt.Errorf("%w: from %s", ErrUnmatchedPong, msg.From)
+	}
+	// PONG is only a liveness proof. It cannot update routing or enclave data.
+	delete(p.pendingProbes, msg.From)
 	delete(p.peerFailures, msg.From)
+	var staleIDs []NodeID
+	if origin, err := peer.Origin(); err == nil {
+		for otherID, other := range p.peers {
+			if otherID == msg.From {
+				continue
+			}
+			if otherOrigin, err := other.Origin(); err == nil && otherOrigin == origin {
+				staleIDs = append(staleIDs, otherID)
+			}
+		}
+	}
 	p.peersMutex.Unlock()
+
+	for _, staleID := range staleIDs {
+		p.removePeer(staleID)
+		if p.metrics != nil {
+			p.metrics.peerRetirements.Inc()
+		}
+		logging.Info("[%s] Retired peer %s: %s answered at the same address", p.localNode.ID, staleID, msg.From)
+	}
 	return nil
 }
 
@@ -487,6 +566,11 @@ func (p *Protocol) startHealthCheck(ctx context.Context) {
 	}
 }
 
+// pingPeers runs one health-check round. Each peer's PING gets a fresh
+// MessageID that its PONG must echo. A round counts at most one failure per
+// peer: the previous PING went unanswered, or this one could not be sent.
+// The previous PING is only judged now, a full interval after it was sent,
+// so a PONG that arrives asynchronously is not counted as missing.
 func (p *Protocol) pingPeers(ctx context.Context) {
 	peers := p.getPeers()
 	var evictions []NodeID
@@ -499,22 +583,55 @@ func (p *Protocol) pingPeers(ctx context.Context) {
 			Timestamp: time.Now(),
 			MessageID: NewMessageID(),
 		}
-		if err := p.transport.Send(ctx, peer, ping); err != nil {
-			p.peersMutex.Lock()
-			p.peerFailures[peer.ID]++
-			failures := p.peerFailures[peer.ID]
+
+		// Record the probe before sending: the PONG can arrive before Send
+		// returns. A missed probe is counted first, so a PONG that arrives
+		// during Send still clears it.
+		p.peersMutex.Lock()
+		if p.peers[peer.ID] == nil {
 			p.peersMutex.Unlock()
+			continue // removed since the snapshot, e.g. retired by a PONG
+		}
+		_, previousUnanswered := p.pendingProbes[peer.ID]
+		if previousUnanswered {
+			p.peerFailures[peer.ID]++
+		}
+		p.pendingProbes[peer.ID] = ping.MessageID
+		p.peersMutex.Unlock()
 
-			if p.metrics != nil {
-				p.metrics.pingFailures.Inc()
+		sendErr := p.transport.Send(ctx, peer, ping)
+
+		p.peersMutex.Lock()
+		if p.peers[peer.ID] == nil {
+			p.peersMutex.Unlock()
+			continue // retired or evicted while the PING was in flight
+		}
+		if sendErr != nil {
+			if p.pendingProbes[peer.ID] == ping.MessageID {
+				delete(p.pendingProbes, peer.ID)
 			}
+			if !previousUnanswered {
+				p.peerFailures[peer.ID]++
+			}
+		}
+		failures := p.peerFailures[peer.ID]
+		p.peersMutex.Unlock()
 
+		if !previousUnanswered && sendErr == nil {
+			continue
+		}
+		if p.metrics != nil {
+			p.metrics.pingFailures.Inc()
+		}
+		if sendErr != nil {
 			logging.Warn("[%s] Ping failed for peer %s (%d/%d): %v",
-				p.localNode.ID, peer.ID, failures, MaxPingFailures, err)
-
-			if failures >= MaxPingFailures {
-				evictions = append(evictions, peer.ID)
-			}
+				p.localNode.ID, peer.ID, failures, MaxPingFailures, sendErr)
+		} else {
+			logging.Warn("[%s] Ping to peer %s got no matching PONG (%d/%d)",
+				p.localNode.ID, peer.ID, failures, MaxPingFailures)
+		}
+		if failures >= MaxPingFailures {
+			evictions = append(evictions, peer.ID)
 		}
 	}
 

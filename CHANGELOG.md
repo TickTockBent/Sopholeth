@@ -31,6 +31,18 @@
 
 ### Replication
 
+- Match health checks to the node that answers (#213). A node rejects a
+  message whose `to` names another ID, and a `PONG` now carries `in_reply_to`
+  with the `PING` it answers. A peer passes a health check only with a
+  matching `PONG` before the next round; an unanswered `PING` is a failure,
+  like one that could not be sent. A matched `PONG` retires any other ID
+  recorded at the same address, counted in `gossip_peer_retirements_total`.
+  A process that restarted under a new ID no longer leaves a permanent ghost
+  record, and a node advertising the wrong address is evicted instead of
+  looking healthy. An ACK addressed to another node is never counted. The node
+  warns at startup when `NODE_ID`, or both `NODE_ADDRESS` and
+  `NODE_HTTP_ORIGIN`, are unset. Upgrade nodes together: older peers do not
+  echo `in_reply_to` and are evicted after three rounds.
 - Bound re-propagation of gossip copies that arrive late (#152). A copy
   that waited in a sender's queue past the receiver's 60-second duplicate
   window was stored again, with a fresh local lifetime, and forwarded again,

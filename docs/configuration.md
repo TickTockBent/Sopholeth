@@ -8,15 +8,23 @@ The dashboard uses `DASHBOARD_STATE_DIR` for its own state.
 | Variable | HTTP node default | Purpose |
 | --- | --- | --- |
 | `NODE_HTTP_PORT` | `8080` | HTTP API, gossip, and WebSocket port. |
-| `NODE_ID` | Generated | Node identifier. Use distinct IDs within a deployment. |
+| `NODE_ID` | Generated | Node identifier. Use distinct IDs within a deployment. A generated ID changes on every start; set a fixed one for any node others rely on. |
 | `NODE_HTTP_ORIGIN` | Empty | External HTTP(S) origin for API/gossip behind a proxy; public roots must match their signed HTTPS origin. |
-| `NODE_ADDRESS` | `localhost` | Advertised hostname or address; does not control listener binding. |
+| `NODE_ADDRESS` | `localhost` | Advertised hostname or address peers use to reach this node; does not control listener binding. |
 | `NODE_NETWORK` | `public` | Signed public discovery or `private` manual discovery. |
 | `NODE_PEERS` | Empty | Comma-separated bootstrap seeds, as bare `host:httpPort` or explicit HTTP(S) origins. |
 | `NODE_ENCLAVE` | `default` | Data replication boundary. |
 | `NODE_INBOUND` | `false` | Accept WebSocket children when `true`; otherwise attach outbound on private networks when seeds are available. Public outbound attachment is deferred. |
 | `NODE_MAX_CHILDREN` | `100` | Substrate attachment limit; `0` disables attachments. |
 | `NODE_GOSSIP_PORT` | `9090` | Legacy advertised metadata; no listener binds this port. |
+
+Set `NODE_ID` and `NODE_ADDRESS` (or `NODE_HTTP_ORIGIN`) explicitly on every
+node that other nodes rely on, and always on public nodes and roots; the node
+logs a warning at startup when either is missing. With a generated ID, each
+restart joins under a new ID, and peers keep the old record until a health
+check retires it. With the `localhost` default, peers on other hosts send this
+node's PINGs and PUTs to themselves, so they evict it and it receives no
+replicas. Embedded MCP nodes are exempt from the warning.
 
 The HTTP listener binds all interfaces. Private mode disables public HTTPS
 discovery; it does not add authentication or bind to loopback. An enclave is

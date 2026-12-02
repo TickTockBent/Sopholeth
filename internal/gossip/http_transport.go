@@ -25,8 +25,11 @@ type SimpleMessage struct {
 	MessageID string `json:"message_id"`
 	// Hops is the number of times a PUT has been forwarded (#152). Omitted
 	// when 0, so a message from the originator looks as it did before.
-	Hops     int             `json:"hops,omitempty"`
-	NodeInfo *SimpleNodeInfo `json:"node_info,omitempty"`
+	Hops int `json:"hops,omitempty"`
+	// InReplyTo is the PING MessageID a PONG answers (#213). Omitted
+	// otherwise.
+	InReplyTo string          `json:"in_reply_to,omitempty"`
+	NodeInfo  *SimpleNodeInfo `json:"node_info,omitempty"`
 }
 
 // SimpleNodeInfo is the wire format for node information in gossip messages.
@@ -53,6 +56,7 @@ func NewSimpleMessage(msg *Message) *SimpleMessage {
 		Timestamp: msg.Timestamp.Unix(),
 		MessageID: msg.MessageID,
 		Hops:      msg.Hops,
+		InReplyTo: msg.InReplyTo,
 	}
 	if msg.NodeInfo != nil {
 		wire.NodeInfo = &SimpleNodeInfo{
@@ -80,6 +84,7 @@ func (wire *SimpleMessage) ToMessage() *Message {
 		Timestamp: time.Unix(wire.Timestamp, 0),
 		MessageID: wire.MessageID,
 		Hops:      wire.Hops,
+		InReplyTo: wire.InReplyTo,
 	}
 	if wire.NodeInfo != nil {
 		enclave := wire.NodeInfo.Enclave

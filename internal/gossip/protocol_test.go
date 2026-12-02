@@ -2,6 +2,7 @@ package gossip
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -11,9 +12,12 @@ import (
 )
 
 // mockTransport is a test transport that can be configured to fail sends.
+// A PING it delivers is answered at once with a matching PONG from the
+// addressed node, unless that node is marked silent (#213).
 type mockTransport struct {
 	mu             sync.Mutex
 	failFor        map[NodeID]bool // peers whose sends should fail
+	silent         map[NodeID]bool // peers that accept PINGs but never answer
 	sendCount      map[NodeID]int
 	sentMessages   []*sentMessage // ordered log of all sent messages
 	messageHandler func(*Message) error
@@ -27,6 +31,7 @@ type sentMessage struct {
 func newMockTransport() *mockTransport {
 	return &mockTransport{
 		failFor:   make(map[NodeID]bool),
+		silent:    make(map[NodeID]bool),
 		sendCount: make(map[NodeID]int),
 	}
 }
@@ -36,13 +41,34 @@ func (t *mockTransport) Stop() error                     { return nil }
 
 func (t *mockTransport) Send(ctx context.Context, node *Node, msg *Message) error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.sendCount[node.ID]++
 	t.sentMessages = append(t.sentMessages, &sentMessage{To: node.ID, Msg: msg})
 	if t.failFor[node.ID] {
+		t.mu.Unlock()
 		return fmt.Errorf("connection refused")
 	}
+	answer := msg.Type == MessageTypePing && !t.silent[node.ID]
+	handler := t.messageHandler
+	t.mu.Unlock()
+
+	if answer && handler != nil {
+		handler(&Message{
+			Type:      MessageTypePong,
+			From:      node.ID,
+			To:        msg.From,
+			Timestamp: time.Now(),
+			MessageID: NewMessageID(),
+			InReplyTo: msg.MessageID,
+			NodeInfo:  node,
+		})
+	}
 	return nil
+}
+
+func (t *mockTransport) setSilent(id NodeID, silent bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.silent[id] = silent
 }
 
 func (t *mockTransport) getSentMessages() []*sentMessage {
@@ -113,44 +139,69 @@ func TestPeerEvictionAfterConsecutiveFailures(t *testing.T) {
 	}
 }
 
+// A peer that accepts PINGs but never answers is counted as failing, one
+// failure per round, and a PONG resets the count only when it answers the
+// outstanding PING (#213).
 func TestPongResetsPingFailures(t *testing.T) {
 	p, mt := newTestProtocol()
 
 	flakyPeer := &Node{ID: "flaky", Address: "flaky", Port: 9090, HTTPPort: 8080, Enclave: "default"}
 	p.addPeer(flakyPeer)
-	mt.setFail("flaky", true)
+	mt.setSilent("flaky", true)
 
-	// Accumulate failures just under the threshold
-	for i := 0; i < MaxPingFailures-1; i++ {
+	// The first round only sends a probe; each later round finds the
+	// previous one unanswered.
+	for i := 0; i < MaxPingFailures; i++ {
 		p.pingPeers(context.Background())
 	}
-
 	if count := p.PeerFailureCount("flaky"); count != MaxPingFailures-1 {
 		t.Fatalf("failure count = %d, want %d", count, MaxPingFailures-1)
 	}
 
-	// Simulate receiving a PONG — peer recovered
-	pong := &Message{
-		Type: MessageTypePong,
-		From: "flaky",
-		NodeInfo: &Node{
-			ID:      "flaky",
-			Enclave: "default",
-		},
+	// Unsolicited, stale and uncorrelated PONGs change nothing.
+	for _, inReplyTo := range []string{"", "not-the-probe"} {
+		pong := &Message{Type: MessageTypePong, From: "flaky", To: "local", InReplyTo: inReplyTo,
+			NodeInfo: &Node{ID: "flaky", Enclave: "default"}}
+		if err := p.handlePong(pong); !errors.Is(err, ErrUnmatchedPong) {
+			t.Fatalf("handlePong(InReplyTo=%q) error = %v, want ErrUnmatchedPong", inReplyTo, err)
+		}
 	}
+	if count := p.PeerFailureCount("flaky"); count != MaxPingFailures-1 {
+		t.Fatalf("failure count after unmatched PONGs = %d, want %d", count, MaxPingFailures-1)
+	}
+
+	// The PONG that answers the outstanding PING resets the count.
+	probeID := lastPingTo(t, mt, "flaky").MessageID
+	pong := &Message{Type: MessageTypePong, From: "flaky", To: "local", InReplyTo: probeID,
+		NodeInfo: &Node{ID: "flaky", Enclave: "default"}}
 	if err := p.handlePong(pong); err != nil {
 		t.Fatalf("handlePong error: %v", err)
 	}
-
-	// Failure count should be reset
 	if count := p.PeerFailureCount("flaky"); count != 0 {
 		t.Fatalf("failure count after PONG = %d, want 0", count)
+	}
+	// It answers once: a replay is unmatched.
+	if err := p.handlePong(pong); !errors.Is(err, ErrUnmatchedPong) {
+		t.Fatalf("replayed PONG error = %v, want ErrUnmatchedPong", err)
 	}
 
 	// Peer should still exist
 	if len(p.GetPeers()) != 1 {
 		t.Fatal("peer should not be evicted after PONG reset")
 	}
+}
+
+// lastPingTo returns the most recent PING mt sent to id.
+func lastPingTo(t *testing.T, mt *mockTransport, id NodeID) *Message {
+	t.Helper()
+	sent := mt.getSentMessages()
+	for i := len(sent) - 1; i >= 0; i-- {
+		if sent[i].To == id && sent[i].Msg.Type == MessageTypePing {
+			return sent[i].Msg
+		}
+	}
+	t.Fatalf("no PING sent to %s", id)
+	return nil
 }
 
 func TestEvictedPeerRejoinsViaBootstrap(t *testing.T) {
