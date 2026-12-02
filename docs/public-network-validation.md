@@ -32,7 +32,7 @@ immediately overwritten with five-minute values after inspecting the clamp.
 
 A temporary node, `soph-live-guest-5cf50e58`, started with the same public bundle,
 `NODE_NETWORK=public`, empty manual seeds, and the default enclave. Its return
-route was `http://100.86.194.72:18081`, bound to Motherbrain's Tailscale interface.
+route was port 18081 on Motherbrain's Tailscale address.
 It used an isolated Docker project, temporary trust-state directory, and an
 8 MiB payload capacity.
 

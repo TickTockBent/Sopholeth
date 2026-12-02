@@ -10,11 +10,13 @@ custody use `sudo`.
 
 ## Hosts and public ingress
 
-| Node ID | Host | Public host address | Tailscale address | Signed origin |
-| --- | --- | --- | --- | --- |
-| `kraid` | DigitalOcean | `134.199.209.61` | `100.98.104.37` | `https://kraid.sopholeth.io` |
-| `ridley` | Hetzner | `88.99.36.65` | `100.80.176.69` | `https://ridley.sopholeth.io` |
-| `motherbrain` | Operator workstation | Cloudflare Tunnel | `100.86.194.72` | `https://motherbrain.sopholeth.io` |
+| Node ID | Host | Public ingress | Signed origin |
+| --- | --- | --- | --- |
+| `kraid` | DigitalOcean | Cloudflare Tunnel | `https://kraid.sopholeth.io` |
+| `ridley` | Hetzner | Cloudflare Tunnel | `https://ridley.sopholeth.io` |
+| `motherbrain` | Operator workstation | Cloudflare Tunnel | `https://motherbrain.sopholeth.io` |
+
+Host and Tailscale addresses are kept in private operator notes, not here.
 
 These placements and hostnames are approved. Each host runs its own root and
 tunnel; no root proxies through another root. Cloudflare remains a shared
