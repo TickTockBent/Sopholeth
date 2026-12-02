@@ -1,4 +1,9 @@
 bin/
+# Binaries from a bare `go build ./cmd/<name>` at the repo root
+/server
+/soph
+/dashboard
+/probesim
 *.exe
 *.dll
 *.so

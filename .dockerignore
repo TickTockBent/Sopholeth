@@ -4,6 +4,10 @@ README.md
 docs/
 *.md
 bin/
+/server
+/soph
+/dashboard
+/probesim
 *.exe
 *.dll
 *.so
