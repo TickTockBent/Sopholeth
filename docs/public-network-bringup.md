@@ -200,6 +200,12 @@ curl --max-time 15 -i http://127.0.0.1:18080/v1/health
 curl --max-time 15 -i "https://$root_id.sopholeth.io/v1/health"
 ```
 
+The Compose file sets a fixed `NODE_ID` (the root ID), `NODE_ADDRESS`, and
+`NODE_HTTP_ORIGIN` from `SOPH_ROOT_ID`. Keep all three fixed across restarts
+and updates: the root role is matched by ID and origin, and a changed ID
+appears to peers as a new node at the old address. The node warns at startup
+if `NODE_ID` or both address settings are missing.
+
 Start Kraid, then Ridley, then Motherbrain. The first root can start with the
 other signed origins offline. Later roots contact all seeds; periodic recovery
 handles missed startup notifications. Allow a minute for topology to settle.

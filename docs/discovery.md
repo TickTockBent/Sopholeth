@@ -27,7 +27,10 @@ the official role and seeds still require a current valid view. Removing a root
 from the manifest leaves any established ordinary peer entry in place.
 
 Unsigned advertisements also cannot change an established ordinary peer's
-origin or enclave. PONG supplies a liveness hint only, never a route update.
+origin or enclave. PONG supplies liveness only, never a route update. A PONG
+counts only when it answers this node's outstanding PING to that ID, and it
+retires other IDs recorded at the same origin (see
+[peer health](architecture.md#peer-health)).
 An ordinary node moving endpoints or enclaves should use a fresh node ID, or
 wait for the old entry to be evicted before rejoining. Ordinary IDs remain
 unauthenticated first claims after eviction or restart; this protects existing

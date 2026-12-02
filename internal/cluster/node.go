@@ -444,8 +444,15 @@ func (cn *ClusterNode) HandleGossipMessage(msg *gossip.Message) error {
 	case gossip.MessageTypePing, gossip.MessageTypePong, gossip.MessageTypeSync, gossip.MessageTypeSyncRequest:
 		// Let the protocol handle its own messages
 		return cn.protocol.HandleMessage(msg)
+	case gossip.MessageTypeAck:
+		// handleAckMessage relays an ACK addressed to another node and never
+		// counts it.
+		return cn.handleGossipMessage(msg)
 	default:
-		// Application messages
+		// A message addressed to another ID is not for this node (#213).
+		if gossip.AddressedElsewhere(msg, cn.localNode.ID) {
+			return fmt.Errorf("%w: %s for %s received by %s", gossip.ErrWrongRecipient, msg.Type, msg.To, cn.localNode.ID)
+		}
 		return cn.handleGossipMessage(msg)
 	}
 }
@@ -573,6 +580,16 @@ func (outcome ackOutcome) String() string {
 }
 
 func (cn *ClusterNode) handleAckMessage(msg *gossip.Message) error {
+	// An ACK addressed to another node is never counted here, even when its
+	// MessageID matches a pending write of ours (#213). A substrate may still
+	// relay it to the attached transient it names; otherwise it is rejected.
+	if gossip.AddressedElsewhere(msg, cn.localNode.ID) {
+		if cn.ackRouter != nil && cn.ackRouter.RouteAck(msg) {
+			return nil
+		}
+		return fmt.Errorf("%w: ACK for %s received by %s", gossip.ErrWrongRecipient, msg.To, cn.localNode.ID)
+	}
+
 	cn.writesMutex.Lock()
 	writeOp, pending := cn.pendingWrites[msg.MessageID]
 	if pending {

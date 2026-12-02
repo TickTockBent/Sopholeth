@@ -81,14 +81,17 @@ func main() {
 
 	logging.Init()
 
-	// Generate a unique node ID
+	// Generate a unique node ID. A generated ID changes on every start;
+	// identityWarnings below tells the operator why that matters (#213).
 	nodeID := os.Getenv("NODE_ID")
-	if nodeID == "" {
+	nodeIDSet := nodeID != ""
+	if !nodeIDSet {
 		nodeID = fmt.Sprintf("node-%d", time.Now().UnixNano())
 	}
 
 	address := os.Getenv("NODE_ADDRESS")
-	if address == "" {
+	addressSet := address != ""
+	if !addressSet {
 		address = "localhost"
 	}
 
@@ -157,6 +160,13 @@ func main() {
 		if err != nil {
 			log.Fatalf("NODE_HTTP_ORIGIN: %v", err)
 		}
+	}
+	for _, warning := range identityWarnings(identitySettings{
+		nodeIDSet: nodeIDSet, generatedID: nodeID,
+		addressSet: addressSet, httpOriginSet: httpOrigin != "",
+		network: network, mcpMode: mcpMode,
+	}) {
+		logging.Warn("%s", warning)
 	}
 	if network == "public" && len(bootstrapNodes) == 0 {
 		var err error

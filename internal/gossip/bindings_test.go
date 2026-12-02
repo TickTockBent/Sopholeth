@@ -29,8 +29,12 @@ func TestUnsignedAdvertisementsCannotMovePeer(t *testing.T) {
 				if err := p.handlePong(&Message{From: "someone-else", NodeInfo: &change}); err == nil {
 					t.Fatal("PONG accepted mismatched sender/node ID")
 				}
-				// Even naming the same sender cannot change the enclave via PONG.
-				if err := p.handlePong(&Message{From: peer.ID, NodeInfo: &change}); err != nil {
+				// Even a PONG that answers the outstanding PING cannot
+				// change the route or enclave.
+				p.peersMutex.Lock()
+				p.pendingProbes[peer.ID] = "probe"
+				p.peersMutex.Unlock()
+				if err := p.handlePong(&Message{From: peer.ID, InReplyTo: "probe", NodeInfo: &change}); err != nil {
 					t.Fatal(err)
 				}
 				if got := p.GetPeers(); len(got) != 1 || *got[0] != peer {
