@@ -64,8 +64,7 @@ checklist for that milestone.
 - Complete release-pipeline review/test gates and artifact verification
   (#223/#224) before distributing a general release. The test deployment uses
   explicitly recorded builds rather than floating image tags.
-- Publish accurate support limits, operator recovery/upgrade instructions,
-  and the distribution terms already flagged for review in `LICENSE`.
+- Publish accurate support limits and operator recovery/upgrade instructions.
 
 Longer testing happens on the running network and disposable local clusters.
 It does not promise independent trusted replicas, global ordering, durable
