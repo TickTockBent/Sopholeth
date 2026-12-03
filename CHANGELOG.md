@@ -31,6 +31,14 @@
 
 ### Replication
 
+- Keep retrying a transient's first WebSocket attach (#175). A transient
+  tried each seed once at boot; if none accepted, it logged "degraded — HTTP
+  gossip only" and stayed unattached until restart, because the reattach loop
+  only starts after a parent connection closes. The first attach now runs
+  through that loop: cached topology, then the seed list, with backoff from
+  5 seconds doubling to 60, until a substrate accepts or the node stops. Each
+  wait between full cycles is jittered to between half and all of the
+  backoff, so transients that failed together do not retry in lockstep.
 - Stop losing a WebSocket hello that arrives right after the upgrade
   (#175). The substrate started reading frames before it registered its
   hello handler, so a hello the transient sent immediately could reach no
