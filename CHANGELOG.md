@@ -31,6 +31,11 @@
 
 ### Replication
 
+- Stop echoing a child's WebSocket PUT back to that child (#175). A
+  substrate fanned every stored PUT out to all children in its enclave,
+  including the child that sent it, which would re-store the value with a
+  fresh local lifetime. It now skips the child named in the PUT's `from`,
+  the same rule gossip forwarding already applies to peers.
 - Keep retrying a transient's first WebSocket attach (#175). A transient
   tried each seed once at boot; if none accepted, it logged "degraded — HTTP
   gossip only" and stayed unattached until restart, because the reattach loop
