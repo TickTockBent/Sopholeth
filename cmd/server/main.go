@@ -244,52 +244,30 @@ func main() {
 		}
 	})
 
-	// Transient bootstrap: if this node accepts no inbound, kick off a
-	// best-effort outbound WS attach to one of the seed substrates after
-	// HTTP bootstrap is done. Failure falls back to HTTP-only operation
-	// (writes still propagate via HTTP gossip; reads of other agents'
-	// writes don't reach this node until reattach succeeds).
+	// Seed provider for tree-side reattach mirrors the cluster's recovery seeds.
+	// Set before StartAttach, whose seed layer reads it.
+	if network != "public" {
+		treeMgr.SetSeedProvider(func() []string { return bootstrapNodes })
+	}
+
+	// Transient bootstrap: if this node accepts no inbound, attach outbound
+	// to a seed substrate after HTTP bootstrap. StartAttach keeps retrying
+	// with jittered, capped backoff until a substrate accepts or the node
+	// stops (#175). Until then the node runs HTTP-only: writes still
+	// propagate via HTTP gossip, but other agents' writes reach it only
+	// once it is attached.
 	if network != "public" && inbound == tree.InboundFalse && len(bootstrapNodes) > 0 {
-		go func(seeds []string) {
+		go func() {
 			// Give the gossip bootstrap a moment to settle so the peer
 			// list reflects the actual cluster before we pick an attach
 			// target. 500ms is enough for the bootstrap response round-trip.
-			time.Sleep(500 * time.Millisecond)
-			for _, seed := range seeds {
-				idx := strings.LastIndex(seed, ":")
-				if idx <= 0 {
-					continue
-				}
-				host := seed[:idx]
-				port, err := strconv.Atoi(seed[idx+1:])
-				if err != nil || port <= 0 {
-					continue
-				}
-				if host == address && port == httpPort {
-					continue
-				}
-				conn, err := ws.ConnectToSubstrate(ctx, host, port, clusterSecret, 10*time.Second)
-				if err != nil {
-					logging.Warn("WS attach to %s failed: %v — trying next seed", seed, err)
-					continue
-				}
-				if _, err := treeMgr.Attach(ctx, conn); err != nil {
-					logging.Warn("WS attach handshake to %s failed: %v", seed, err)
-					conn.Close(1000, "")
-					continue
-				}
-				// parent dispatch was installed by treeMgr.Attach via
-				// SetParentDispatch; nothing extra to wire here.
-				conn.StartHeartbeat()
-				logging.Info("Transient mode: attached to substrate at %s", seed)
+			select {
+			case <-time.After(500 * time.Millisecond):
+			case <-ctx.Done():
 				return
 			}
-			logging.Warn("Transient mode: no seed accepted WS attach (degraded — HTTP gossip only)")
-		}(bootstrapNodes)
-	}
-	// Seed provider for tree-side reattach mirrors the cluster's recovery seeds.
-	if network != "public" {
-		treeMgr.SetSeedProvider(func() []string { return bootstrapNodes })
+			treeMgr.StartAttach()
+		}()
 	}
 	// Public transient/WSS support is deferred. Never reinterpret an HTTPS
 	// discovery origin as a plaintext WebSocket address.

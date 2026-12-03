@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
@@ -118,6 +119,13 @@ type Manager struct {
 	onReattach       func(*ws.Connection)
 	seedProvider     func() []string
 
+	// Backoff between full reattach cycles: starts at backoffInitial,
+	// doubles, caps at backoffMax, and each wait is jittered. Fields rather
+	// than constants so tests can shorten them.
+	backoffInitial time.Duration
+	backoffMax     time.Duration
+	jitter         func(time.Duration) time.Duration
+
 	// parentDispatch is the application-level gossip handler installed on
 	// every parent connection (initial Attach and every successful reattach)
 	// before Attach returns. Setting this up-front closes the window where
@@ -159,6 +167,9 @@ func NewManager(local *gossip.Node, peers Peerer, opts Options) *Manager {
 		stopCh:         make(chan struct{}),
 		stopCtx:        stopCtx,
 		stopCancel:     stopCancel,
+		backoffInitial: ReattachBackoffInitial,
+		backoffMax:     ReattachBackoffMax,
+		jitter:         equalJitter,
 	}
 	if opts.Inbound == InboundTrue {
 		m.role = RoleSubstrate
@@ -456,6 +467,18 @@ func (m *Manager) attach(ctx context.Context, conn *ws.Connection, timeout time.
 	return welcome, nil
 }
 
+// StartAttach attaches a transient to a substrate in the background and
+// keeps trying until one accepts or the manager stops (#175). It runs the
+// reattach loop with no goodbye-supplied alternatives, so the first attach
+// tries cached topology (empty at boot) and then the seed list, with the
+// same jittered, capped backoff between full cycles. A transient that boots
+// while every substrate is down joins the tree once one comes back instead
+// of staying HTTP-only until restart. Safe to call more than once; a loop
+// already running absorbs the call.
+func (m *Manager) StartAttach() {
+	m.triggerReattach(nil)
+}
+
 // triggerReattach is the single-flight entry point for the reattach loop.
 // Concurrent invocations (goodbye and close firing back-to-back) collapse
 // to one running loop. The loop runs in its own goroutine tracked by m.wg
@@ -485,7 +508,7 @@ func (m *Manager) triggerReattach(supplied []ws.AlternativeParent) {
 }
 
 func (m *Manager) reattachLoop(supplied []ws.AlternativeParent) {
-	backoff := ReattachBackoffInitial
+	backoff := m.backoffInitial
 	for !m.stopping.Load() {
 		// Layer 1: goodbye-supplied alternatives — single-shot.
 		if len(supplied) > 0 {
@@ -526,15 +549,27 @@ func (m *Manager) reattachLoop(supplied []ws.AlternativeParent) {
 			}
 		}
 
-		logging.Warn("All reattach paths failed — sleeping %v before retry (local store still serves reads)", backoff)
-		if !m.sleep(backoff) {
+		wait := m.jitter(backoff)
+		logging.Warn("All attach paths failed — sleeping %v before retry (local store still serves reads)", wait)
+		if !m.sleep(wait) {
 			return
 		}
 		backoff *= 2
-		if backoff > ReattachBackoffMax {
-			backoff = ReattachBackoffMax
+		if backoff > m.backoffMax {
+			backoff = m.backoffMax
 		}
 	}
+}
+
+// equalJitter returns a duration in [d/2, d]. Transients that failed
+// together (a substrate restart, a network blip) then retry spread over half
+// the backoff instead of in lockstep, while every wait stays at least d/2.
+func equalJitter(d time.Duration) time.Duration {
+	if d <= 1 {
+		return d
+	}
+	half := d / 2
+	return half + rand.N(d-half+1)
 }
 
 // tryAlternatives walks alts in order, attempting attach to each. Returns
@@ -553,17 +588,17 @@ func (m *Manager) tryAlternatives(alts []ws.AlternativeParent, perAttemptTimeout
 		if alt.Address == m.local.Address && alt.HTTPPort == m.local.HTTPPort {
 			continue
 		}
-		logging.Info("Attempting reattach to %s (%s:%d)", alt.ID, alt.Address, alt.HTTPPort)
+		logging.Info("Attempting attach to %s (%s:%d)", alt.ID, alt.Address, alt.HTTPPort)
 		ctx, cancel := context.WithTimeout(m.stopCtx, perAttemptTimeout)
 		conn, err := m.dialer(ctx, alt.Address, alt.HTTPPort, m.opts.ClusterSecret, perAttemptTimeout)
 		cancel()
 		if err != nil {
-			logging.Warn("Reattach to %s failed: %v", alt.ID, err)
+			logging.Warn("Attach to %s failed: %v", alt.ID, err)
 			continue
 		}
 		welcome, err := m.attach(m.stopCtx, conn, perAttemptTimeout)
 		if err != nil {
-			logging.Warn("Reattach to %s handshake failed: %v", alt.ID, err)
+			logging.Warn("Attach to %s handshake failed: %v", alt.ID, err)
 			if !conn.IsClosed() {
 				conn.Close(1000, "")
 			}
@@ -575,11 +610,11 @@ func (m *Manager) tryAlternatives(alts []ws.AlternativeParent, perAttemptTimeout
 		cb := m.onReattach
 		m.mu.Unlock()
 		if !stillActive {
-			logging.Warn("Reattach to %s dropped before activation; trying next", alt.ID)
+			logging.Warn("Attach to %s dropped before activation; trying next", alt.ID)
 			continue
 		}
 		_ = welcome // attach() already populated lastKnownAlts and installed handlers
-		logging.Info("Reattached to %s — gossip resumed", alt.ID)
+		logging.Info("Attached via %s — gossip resumed", alt.ID)
 		if cb != nil {
 			cb(conn)
 		}
