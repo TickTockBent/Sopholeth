@@ -31,6 +31,16 @@
 
 ### Replication
 
+- Keep a cross-enclave WebSocket child out of the substrate's replication
+  (#173). A substrate accepted children of any enclave and filtered only the
+  writes it sent down to them. A `PUT` from a child in another enclave, sent
+  directly or inside a `topology_sync` envelope, was stored, relayed into the
+  substrate's enclave and acknowledged, and the child's `ACK` frames could be
+  relayed to another child's write. The substrate now drops `PUT` and `ACK`
+  frames from a child whose hello names another enclave; topology frames
+  (`PING`, `PONG`, `SYNC`, `SYNC_REQUEST`) are still accepted. Same-enclave
+  children are unchanged. WebSocket attachment stays disabled on the public
+  network.
 - Match health checks to the node that answers (#213). A node rejects a
   message whose `to` names another ID, and a `PONG` now carries `in_reply_to`
   with the `PING` it answers. A peer passes a health check only with a

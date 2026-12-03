@@ -25,9 +25,17 @@ import (
 // tree manager (for state assertions), and a cleanup func.
 func newSubstrateTestServer(t *testing.T) (*httptest.Server, *cluster.ClusterNode, *tree.Manager, func()) {
 	t.Helper()
+	return newSubstrateTestServerWith(t, 1, 5*time.Second)
+}
+
+// newSubstrateTestServerWith is newSubstrateTestServer with a chosen
+// replication factor and write timeout, for tests that need a quorum the
+// local write alone cannot meet.
+func newSubstrateTestServerWith(t *testing.T, replicationFactor int, writeTimeout time.Duration) (*httptest.Server, *cluster.ClusterNode, *tree.Manager, func()) {
+	t.Helper()
 	cn := cluster.NewClusterNode(
 		"substrate-1", "127.0.0.1", 0, 0,
-		1, 0, 5*time.Second, "", "default",
+		replicationFactor, 0, writeTimeout, "", "default",
 	)
 	ctx, cancel := context.WithCancel(context.Background())
 	if err := cn.Start(ctx, nil); err != nil {

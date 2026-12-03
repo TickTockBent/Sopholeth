@@ -669,6 +669,25 @@ func (m *Manager) ClearAckRoute(messageID string) {
 // HTTP gossip mesh down to its attached transients, so transients see
 // other agents' writes in their local store. Errors from a single child do
 // not abort the broadcast — best-effort like HTTP gossip.
+// AcceptFromChild reports whether a gossip frame from an attached child
+// may enter this node's cluster handler (#173). Every child shares
+// topology, so PING, PONG, SYNC and SYNC_REQUEST are always accepted.
+// Anything else (PUT, ACK, or a type added later) is replication traffic
+// and is accepted only from a child in this node's enclave: a PUT from a
+// cross-enclave child must not be stored, relayed into the enclave or
+// ACKed, and its ACKs must not be counted or relayed. Enclaves are
+// replication scope, not authentication; this honors the enclave the
+// child declared in its hello, normalized there, as BroadcastToChildren
+// does in the other direction.
+func (m *Manager) AcceptFromChild(conn *ws.Connection, msgType gossip.MessageType) bool {
+	switch msgType {
+	case gossip.MessageTypePing, gossip.MessageTypePong,
+		gossip.MessageTypeSync, gossip.MessageTypeSyncRequest:
+		return true
+	}
+	return conn.RemoteEnclave() == m.local.Enclave
+}
+
 func (m *Manager) BroadcastToChildren(msg *gossip.Message) {
 	m.mu.Lock()
 	if len(m.children) == 0 {

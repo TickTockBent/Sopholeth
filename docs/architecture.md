@@ -235,6 +235,15 @@ transient use an outbound connection to participate without relying on direct
 inbound reachability. Public WebSocket participation remains disabled pending
 multi-substrate validation and safeguards; the testnet uses HTTP gossip.
 
+Any transient may attach to a substrate and share topology, whatever enclave
+its hello names. Replication stays inside the enclave in both directions: a
+substrate sends writes only to children in its own enclave, and it drops
+`PUT` and `ACK` frames from a child in another enclave, whatever envelope
+carries them. Such a write is not stored, relayed into the substrate's
+enclave or acknowledged, and such an ACK is neither counted nor relayed to
+another child. The check honors the enclave the child declared; enclaves are
+replication scope, not authentication.
+
 ## Access and retention
 
 Anyone who can reach the client API can read, list, or overwrite values.
