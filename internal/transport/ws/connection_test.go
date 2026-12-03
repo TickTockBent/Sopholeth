@@ -419,7 +419,11 @@ func TestHelloDoesNotFireOnMessage(t *testing.T) {
 	if err := client.SendAttachment(AttachmentTypeHello, hello); err != nil {
 		t.Fatalf("send: %v", err)
 	}
-	<-attachCh
+	select {
+	case <-attachCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("hello never reached the attachment handler")
+	}
 	time.Sleep(50 * time.Millisecond)
 	if n := msgCalls.Load(); n != 0 {
 		t.Errorf("OnMessage fired for lifecycle frame: %d times", n)

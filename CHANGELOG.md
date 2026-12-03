@@ -31,6 +31,12 @@
 
 ### Replication
 
+- Stop losing a WebSocket hello that arrives right after the upgrade
+  (#175). The substrate started reading frames before it registered its
+  hello handler, so a hello the transient sent immediately could reach no
+  handler: the transient waited out its 10-second attach timeout and the
+  substrate held the socket until its 30-second no-hello watchdog. The
+  substrate now registers its handlers before it reads the first frame.
 - Keep a cross-enclave WebSocket child out of the substrate's replication
   (#173). A substrate accepted children of any enclave and filtered only the
   writes it sent down to them. A `PUT` from a child in another enclave, sent
