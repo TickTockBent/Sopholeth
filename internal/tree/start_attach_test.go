@@ -17,6 +17,7 @@ import (
 func shortenBackoff(m *Manager) {
 	m.backoffInitial = 5 * time.Millisecond
 	m.backoffMax = 20 * time.Millisecond
+	m.firstAttemptSpread = 0
 }
 
 // TestStartAttachRetriesUntilASeedAccepts pins #175 item 2: a transient

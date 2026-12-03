@@ -91,6 +91,12 @@ without it retain the explicit legacy `http://address:http_port` route.
 A malformed explicit origin fails rather than falling back to plaintext.
 Use matching builds: older peers do not preserve this field.
 
+The optional `inbound` field (`"true"` or `"false"`) travels the same way and
+says whether the node accepts WebSocket children. Older builds omit it, and
+peers treat a missing value as unknown, so mixed versions interoperate. A
+record first learned without it takes the value from a later advertisement
+of the same route; a known value is not overwritten.
+
 Explicit HTTP(S) URLs use their scheme's default port; bare addresses still
 use HTTP port 8080. Neither bootstrap nor gossip follows redirects. System CA
 and hostname verification stay enabled. The signed origin authenticates the

@@ -206,6 +206,12 @@ func main() {
 		seeds := append([]string(nil), bootstrapNodes...)
 		clusterNode.SetSeedProvider(func() []string { return seeds })
 	}
+	inbound := tree.InboundFalse
+	if strings.EqualFold(os.Getenv("NODE_INBOUND"), "true") {
+		inbound = tree.InboundTrue
+	}
+	// Advertise it, so transients skip non-substrates as attach candidates.
+	clusterNode.SetInbound(inbound == tree.InboundTrue)
 	if err := clusterNode.Start(ctx, bootstrapNodes); err != nil {
 		log.Fatalf("Failed to start cluster node: %v", err)
 	}
@@ -214,15 +220,12 @@ func main() {
 	// nodes (NODE_INBOUND=true) accept inbound WS attachments and act as
 	// AckRouter + ChildBroadcaster for the cluster node. Transients
 	// (default, NODE_INBOUND=false) attach outbound after bootstrap.
-	inbound := tree.InboundFalse
-	if strings.EqualFold(os.Getenv("NODE_INBOUND"), "true") {
-		inbound = tree.InboundTrue
-	}
 	maxChildren := envInt("NODE_MAX_CHILDREN", tree.DefaultMaxChildren)
 	treeMgr := tree.NewManager(
 		&gossip.Node{
 			ID: gossip.NodeID(nodeID), Address: address,
 			Port: gossipPort, HTTPPort: httpPort, HTTPOrigin: httpOrigin, Enclave: enclave,
+			Inbound: string(inbound),
 		},
 		clusterPeerer{cn: clusterNode},
 		tree.Options{

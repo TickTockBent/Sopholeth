@@ -14,7 +14,7 @@ The dashboard uses `DASHBOARD_STATE_DIR` for its own state.
 | `NODE_NETWORK` | `public` | Signed public discovery or `private` manual discovery. |
 | `NODE_PEERS` | Empty | Comma-separated bootstrap seeds, as bare `host:httpPort` or explicit HTTP(S) origins. |
 | `NODE_ENCLAVE` | `default` | Data replication boundary. |
-| `NODE_INBOUND` | `false` | Accept WebSocket children when `true`; otherwise attach outbound on private networks when seeds are available, retrying with jittered backoff (5s doubling to 60s) until a substrate accepts. Public outbound attachment is deferred. |
+| `NODE_INBOUND` | `false` | Accept WebSocket children when `true`; otherwise attach outbound on private networks when seeds are available, retrying with jittered backoff (5s doubling to 60s) until a substrate accepts. Advertised to peers as `inbound`, so transients skip nodes that accept no children. Public outbound attachment is deferred. |
 | `NODE_MAX_CHILDREN` | `100` | Substrate attachment limit; `0` disables attachments. |
 | `NODE_GOSSIP_PORT` | `9090` | Legacy advertised metadata; no listener binds this port. |
 

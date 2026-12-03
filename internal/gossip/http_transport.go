@@ -40,6 +40,7 @@ type SimpleNodeInfo struct {
 	HTTPPort   int    `json:"http_port"`
 	HTTPOrigin string `json:"http_origin,omitempty"`
 	Enclave    string `json:"enclave,omitempty"` // Empty treated as "default" for backwards compat
+	Inbound    string `json:"inbound,omitempty"` // "true" | "false" | "" (unknown)
 }
 
 // NewSimpleMessage converts msg to its wire form. Every transport and handler
@@ -66,6 +67,7 @@ func NewSimpleMessage(msg *Message) *SimpleMessage {
 			HTTPPort:   msg.NodeInfo.HTTPPort,
 			HTTPOrigin: msg.NodeInfo.HTTPOrigin,
 			Enclave:    msg.NodeInfo.Enclave,
+			Inbound:    msg.NodeInfo.Inbound,
 		}
 	}
 	return wire
@@ -98,6 +100,7 @@ func (wire *SimpleMessage) ToMessage() *Message {
 			HTTPPort:   wire.NodeInfo.HTTPPort,
 			HTTPOrigin: wire.NodeInfo.HTTPOrigin,
 			Enclave:    enclave,
+			Inbound:    wire.NodeInfo.Inbound,
 		}
 	}
 	return msg
