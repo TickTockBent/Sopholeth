@@ -744,6 +744,13 @@ func (m *Manager) BroadcastToChildren(msg *gossip.Message) {
 		if c.RemoteEnclave() != m.local.Enclave {
 			continue
 		}
+		// Never send a write back to the child that originated it (#175).
+		// It already holds the value, and an echo would re-store it with a
+		// fresh local lifetime. Same rule as gossip forwarding, which skips
+		// msg.From when it picks peers; From survives every relay hop.
+		if c.RemoteNodeID() == string(msg.From) {
+			continue
+		}
 		if err := c.SendGossip(msg); err != nil {
 			logging.Debug("BroadcastToChildren: send to %s failed: %v", c.RemoteNodeID(), err)
 		}
