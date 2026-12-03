@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -297,6 +298,13 @@ func (cn *ClusterNode) SetRootBindings(bindings map[gossip.NodeID]gossip.PeerBin
 // SetHTTPOrigin sets the externally reachable API/gossip origin before Start.
 // Listener ports may differ when a TLS proxy fronts the node.
 func (cn *ClusterNode) SetHTTPOrigin(origin string) { cn.localNode.HTTPOrigin = origin }
+
+// SetInbound records whether this node accepts WebSocket children, so its
+// advertisements let transients skip it as an attach candidate (#175).
+// Call before Start.
+func (cn *ClusterNode) SetInbound(accepts bool) {
+	cn.localNode.Inbound = strconv.FormatBool(accepts)
+}
 
 // ConfigureBootstrap must be called before Start. nil uses the system CA store
 // and the ordinary private/explicit bootstrap behavior. It returns an error,

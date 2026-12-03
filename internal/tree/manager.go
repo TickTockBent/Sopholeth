@@ -41,6 +41,10 @@ const (
 	// ReattachBackoffMax caps the exponential backoff between full cycles.
 	ReattachBackoffMax = 60 * time.Second
 
+	// FirstAttemptSpread bounds the random delay before an attach loop's
+	// first dial, spreading out the children of a departing substrate.
+	FirstAttemptSpread = 2 * time.Second
+
 	// CachedAltConnectTimeout is the per-attempt timeout for cached
 	// welcome-topology alternatives — short because entries may be stale.
 	CachedAltConnectTimeout = 5 * time.Second
@@ -125,6 +129,10 @@ type Manager struct {
 	backoffInitial time.Duration
 	backoffMax     time.Duration
 	jitter         func(time.Duration) time.Duration
+	// firstAttemptSpread bounds a random delay before the loop's first dial,
+	// so the children of a departing substrate do not all dial the same
+	// alternatives at once (#175).
+	firstAttemptSpread time.Duration
 
 	// parentDispatch is the application-level gossip handler installed on
 	// every parent connection (initial Attach and every successful reattach)
@@ -170,6 +178,8 @@ func NewManager(local *gossip.Node, peers Peerer, opts Options) *Manager {
 		backoffInitial: ReattachBackoffInitial,
 		backoffMax:     ReattachBackoffMax,
 		jitter:         equalJitter,
+
+		firstAttemptSpread: FirstAttemptSpread,
 	}
 	if opts.Inbound == InboundTrue {
 		m.role = RoleSubstrate
@@ -422,7 +432,7 @@ func (m *Manager) attach(ctx context.Context, conn *ws.Connection, timeout time.
 	m.mu.Lock()
 	m.parent = conn
 	m.role = RoleTransient
-	m.lastKnownAlts = buildAltsFromTopology(welcome.Topology, string(m.local.ID))
+	m.lastKnownAlts = buildAltsFromTopology(welcome.Topology, string(m.local.ID), m.local.Enclave)
 	m.mu.Unlock()
 	conn.SetRemote(welcome.YourPosition.ParentID, m.local.Enclave)
 
@@ -508,6 +518,9 @@ func (m *Manager) triggerReattach(supplied []ws.AlternativeParent) {
 }
 
 func (m *Manager) reattachLoop(supplied []ws.AlternativeParent) {
+	if m.firstAttemptSpread > 0 && !m.sleep(rand.N(m.firstAttemptSpread+1)) {
+		return
+	}
 	backoff := m.backoffInitial
 	for !m.stopping.Load() {
 		// Layer 1: goodbye-supplied alternatives — single-shot.
@@ -800,27 +813,22 @@ func (m *Manager) getAlternativeSubstrates(enclave string) []ws.AlternativeParen
 		enclave = m.local.Enclave
 	}
 	peers := m.gossip.GetPeers()
-	var sameEnclave, other []*gossip.Node
+	candidates := make([]attachCandidate, 0, len(peers))
 	for _, p := range peers {
-		if p.Enclave == enclave {
-			sameEnclave = append(sameEnclave, p)
-		} else {
-			other = append(other, p)
-		}
-	}
-	candidates := append(sameEnclave, other...)
-	if len(candidates) > 5 {
-		candidates = candidates[:5]
-	}
-	out := make([]ws.AlternativeParent, 0, len(candidates))
-	for _, p := range candidates {
-		out = append(out, ws.AlternativeParent{
-			ID:         string(p.ID),
-			Address:    p.Address,
-			HTTPPort:   p.HTTPPort,
-			HTTPOrigin: p.HTTPOrigin,
-			Enclave:    p.Enclave,
+		candidates = append(candidates, attachCandidate{
+			alt: ws.AlternativeParent{
+				ID:         string(p.ID),
+				Address:    p.Address,
+				HTTPPort:   p.HTTPPort,
+				HTTPOrigin: p.HTTPOrigin,
+				Enclave:    p.Enclave,
+			},
+			inbound: p.Inbound,
 		})
+	}
+	out := rankAttachCandidates(candidates, enclave)
+	if len(out) > 5 {
+		out = out[:5]
 	}
 	return out
 }
@@ -884,6 +892,7 @@ func buildWelcomeTopology(peers []*gossip.Node, local *gossip.Node) []gossip.Sim
 				HTTPPort:   n.HTTPPort,
 				HTTPOrigin: n.HTTPOrigin,
 				Enclave:    n.Enclave,
+				Inbound:    n.Inbound,
 			},
 		})
 	}
@@ -894,8 +903,8 @@ func buildWelcomeTopology(peers []*gossip.Node, local *gossip.Node) []gossip.Sim
 // entries for the reattach cache. Self is excluded — the address+port skip
 // inside tryAlternatives is the literal-match safety net, but stripping self
 // up front keeps the cache honest.
-func buildAltsFromTopology(topology []gossip.SimpleMessage, selfID string) []ws.AlternativeParent {
-	out := make([]ws.AlternativeParent, 0, len(topology))
+func buildAltsFromTopology(topology []gossip.SimpleMessage, selfID, enclave string) []ws.AlternativeParent {
+	candidates := make([]attachCandidate, 0, len(topology))
 	for _, sync := range topology {
 		if sync.NodeInfo == nil {
 			continue
@@ -903,13 +912,50 @@ func buildAltsFromTopology(topology []gossip.SimpleMessage, selfID string) []ws.
 		if sync.NodeInfo.ID == selfID {
 			continue
 		}
-		out = append(out, ws.AlternativeParent{
-			ID:         sync.NodeInfo.ID,
-			Address:    sync.NodeInfo.Address,
-			HTTPPort:   sync.NodeInfo.HTTPPort,
-			HTTPOrigin: sync.NodeInfo.HTTPOrigin,
-			Enclave:    sync.NodeInfo.Enclave,
+		candidates = append(candidates, attachCandidate{
+			alt: ws.AlternativeParent{
+				ID:         sync.NodeInfo.ID,
+				Address:    sync.NodeInfo.Address,
+				HTTPPort:   sync.NodeInfo.HTTPPort,
+				HTTPOrigin: sync.NodeInfo.HTTPOrigin,
+				Enclave:    sync.NodeInfo.Enclave,
+			},
+			inbound: sync.NodeInfo.Inbound,
 		})
+	}
+	return rankAttachCandidates(candidates, enclave)
+}
+
+// attachCandidate is a possible parent with its advertised inbound claim.
+type attachCandidate struct {
+	alt     ws.AlternativeParent
+	inbound string
+}
+
+// rankAttachCandidates orders possible parents for a transient (#175).
+// Peers that say they accept no children are dropped: dialing them only
+// returns 404. The rest are ordered same enclave first, since a child
+// replicates only within its parent's enclave, then within each enclave
+// peers that say they accept children before peers that say nothing
+// (older builds). The order within each group is kept.
+func rankAttachCandidates(candidates []attachCandidate, enclave string) []ws.AlternativeParent {
+	var groups [4][]ws.AlternativeParent
+	for _, c := range candidates {
+		if c.inbound == "false" {
+			continue
+		}
+		group := 0
+		if c.alt.Enclave != enclave {
+			group += 2
+		}
+		if c.inbound != "true" {
+			group++
+		}
+		groups[group] = append(groups[group], c.alt)
+	}
+	out := make([]ws.AlternativeParent, 0, len(candidates))
+	for _, g := range groups {
+		out = append(out, g...)
 	}
 	return out
 }

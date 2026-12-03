@@ -31,6 +31,17 @@
 
 ### Replication
 
+- Spread out reattachment and skip candidates that accept no children
+  (#175). When a substrate left, every child dialed the same alternatives at
+  once, and the alternatives were the first five peers as they came, so peers
+  that cannot accept children (their `/v1/ws` returns 404) could fill every
+  slot. Nodes now advertise an optional `inbound` field (`"true"`/`"false"`)
+  in bootstrap and gossip node information. Alternatives, both those a
+  substrate hands out and those a transient caches from its welcome, drop
+  peers that say `"false"` and list same-enclave peers first, then peers that
+  say `"true"` before peers that say nothing. A transient waits a random
+  delay of up to 2 seconds before its first attach attempt. Older builds omit
+  the field and are treated as unknown; no coordinated upgrade is needed.
 - Stop echoing a child's WebSocket PUT back to that child (#175). A
   substrate fanned every stored PUT out to all children in its enclave,
   including the child that sent it, which would re-store the value with a

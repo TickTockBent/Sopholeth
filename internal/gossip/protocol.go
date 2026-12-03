@@ -80,6 +80,11 @@ type Node struct {
 	HTTPPort   int    `json:"http_port"` // HTTP API port
 	HTTPOrigin string `json:"http_origin,omitempty"`
 	Enclave    string `json:"enclave"` // Replication boundary (default: "default")
+	// Inbound is the node's own claim that it accepts WebSocket children:
+	// "true", "false", or empty when unknown (older builds do not send it).
+	// Routing metadata like Address, not a credential; a false claim only
+	// costs a transient one failed dial (#175).
+	Inbound string `json:"inbound,omitempty"`
 }
 
 func (n *Node) String() string {
@@ -336,6 +341,12 @@ func (p *Protocol) addPeer(node *Node) bool {
 	if existing := p.peers[node.ID]; existing != nil {
 		existingOrigin, _ := existing.Origin()
 		matches := existingOrigin == origin && existing.Enclave == copy.Enclave
+		// A record first learned from an older build has no inbound claim;
+		// take one from a later advertisement of the same route. A known
+		// claim is not overwritten, since relays may carry stale copies.
+		if matches && existing.Inbound == "" && copy.Inbound != "" {
+			existing.Inbound = copy.Inbound
+		}
 		p.peersMutex.Unlock()
 		if !matches {
 			logging.Warn("[%s] Rejected peer %s: advertisement changes established route or enclave", p.localNode.ID, node.ID)

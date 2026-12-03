@@ -244,6 +244,17 @@ enclave or acknowledged, and such an ACK is neither counted nor relayed to
 another child. The check honors the enclave the child declared; enclaves are
 replication scope, not authentication.
 
+Each node advertises whether it accepts children (`inbound` in its node
+information: `"true"`, `"false"`, or absent from older builds). When a
+substrate hands a transient alternatives (in its welcome topology, or when it
+says goodbye), and when the transient picks a new parent, peers that say
+`"false"` are skipped. Peers in the transient's enclave come first, and within
+an enclave peers that say `"true"` come before peers that say nothing. The
+claim is routing metadata like an address, not a credential; a false claim
+costs one failed dial. A transient waits a random delay of up to 2 seconds
+before its first attach attempt, so the children of a departing substrate do
+not all dial the same alternatives at once.
+
 ## Access and retention
 
 Anyone who can reach the client API can read, list, or overwrite values.

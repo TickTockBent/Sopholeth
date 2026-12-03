@@ -35,6 +35,7 @@ type BootstrapRequest struct {
 	HTTPPort   int    `json:"http_port"`
 	HTTPOrigin string `json:"http_origin,omitempty"`
 	Enclave    string `json:"enclave,omitempty"` // Empty treated as "default"
+	Inbound    string `json:"inbound,omitempty"` // See Node.Inbound
 }
 
 // BootstrapResponse contains the current cluster topology
@@ -63,6 +64,7 @@ func (p *Protocol) Bootstrap(ctx context.Context, seedNodes []string) error {
 		HTTPPort:   p.localNode.HTTPPort,
 		HTTPOrigin: p.localNode.HTTPOrigin,
 		Enclave:    p.localNode.Enclave,
+		Inbound:    p.localNode.Inbound,
 	}
 
 	// The omega signed list contains every root, so a root bootstrapping
@@ -186,6 +188,7 @@ func (p *Protocol) HandleBootstrap(req *BootstrapRequest) *BootstrapResponse {
 		HTTPPort:   req.HTTPPort,
 		HTTPOrigin: req.HTTPOrigin,
 		Enclave:    enclave,
+		Inbound:    req.Inbound,
 	}
 
 	// Do not acknowledge or propagate a rejected route advertisement.
