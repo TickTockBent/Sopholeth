@@ -65,6 +65,16 @@ type Connection struct {
 // HMAC signing of every outgoing payload and verification of every incoming
 // payload; passing "" disables signing (open-cluster mode).
 func NewConnection(ws *websocket.Conn, clusterSecret string) *Connection {
+	c := newUnstartedConnection(ws, clusterSecret)
+	c.startReading()
+	return c
+}
+
+// newUnstartedConnection builds a Connection without starting its read loop,
+// so the owner can register handlers before the first frame is dispatched.
+// Handler uses it: a hello the peer sends right after the upgrade would
+// otherwise reach an empty handler list and be lost (#175).
+func newUnstartedConnection(ws *websocket.Conn, clusterSecret string) *Connection {
 	c := &Connection{
 		ws:              ws,
 		clusterSecret:   clusterSecret,
@@ -75,8 +85,12 @@ func NewConnection(ws *websocket.Conn, clusterSecret string) *Connection {
 		c.missedPongs.Store(0)
 		return nil
 	})
-	go c.readLoop()
 	return c
+}
+
+// startReading starts the read loop. Call it once.
+func (c *Connection) startReading() {
+	go c.readLoop()
 }
 
 // handlerEntry wraps a multi-subscriber lifecycle callback with a stable ID

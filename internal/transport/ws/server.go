@@ -9,8 +9,10 @@ import (
 )
 
 // Handler returns the HTTP handler for the /v1/ws endpoint. On successful
-// upgrade, onAccept is invoked with the wrapped Connection; the handler then
-// returns, and the connection's read loop drives lifecycle from there.
+// upgrade, onAccept is invoked with the wrapped Connection before its read
+// loop starts, so every handler onAccept registers sees the first frame.
+// Keep onAccept short: nothing is read until it returns. The read loop then
+// drives the connection's lifecycle.
 //
 // allowOrigin matches gorilla's Upgrader.CheckOrigin contract — pass nil to
 // accept any origin (the node's CORS policy is intentionally permissive; see #38).
@@ -30,9 +32,13 @@ func Handler(clusterSecret string, allowOrigin func(*http.Request) bool, onAccep
 			logging.Warn("WebSocket upgrade failed: %v", err)
 			return
 		}
-		conn := NewConnection(ws, clusterSecret)
+		// Run onAccept before the read loop starts, so handlers it registers
+		// see the first frame. A hello sent right after the upgrade was
+		// otherwise dispatched to no handlers and lost (#175).
+		conn := newUnstartedConnection(ws, clusterSecret)
 		if onAccept != nil {
 			onAccept(conn)
 		}
+		conn.startReading()
 	}
 }

@@ -185,7 +185,11 @@ func TestWSPutStoresLocallyAndAcks(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("hello: %v", err)
 	}
-	<-helloDone
+	select {
+	case <-helloDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no welcome for transient-A")
+	}
 
 	// PUT over WS.
 	put := &gossip.Message{
@@ -262,7 +266,11 @@ func TestWSReceivePathFanout(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("hello: %v", err)
 	}
-	<-welcomeCh
+	select {
+	case <-welcomeCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no welcome for transient-B")
+	}
 
 	// Simulate a PUT arriving from another enclave peer via HTTP gossip.
 	msg := &gossip.Message{
