@@ -4,8 +4,10 @@
 // Substrate nodes (NODE_INBOUND=true) accept inbound WS connections at
 // /v1/ws. Transient nodes (NODE_INBOUND=false, the default) dial a
 // substrate's /v1/ws after HTTP bootstrap and stay attached. Gossip
-// frames sent over WS carry the same JSON wire format as HTTP gossip;
-// a node processes a PUT identically regardless of the arrival transport.
+// frames sent over WS carry the same JSON wire format as HTTP gossip; a
+// transient processes a PUT its substrate sends down the pipe the way it
+// processes one that arrives over HTTP. Which frames a substrate accepts
+// from a child is decided above this package (tree.AcceptFromChild).
 //
 // The AttachmentMessage envelope adds three lifecycle types (hello,
 // welcome, goodbye) that HTTP gossip does not need.

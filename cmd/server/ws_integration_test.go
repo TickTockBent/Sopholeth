@@ -46,7 +46,6 @@ func newSubstrateTestServerWith(t *testing.T, replicationFactor int, writeTimeou
 		clusterPeerer{cn: cn},
 		tree.Options{Inbound: tree.InboundTrue, MaxChildren: tree.DefaultMaxChildren},
 	)
-	cn.SetAckRouter(tm)
 	cn.SetChildBroadcaster(tm)
 
 	securityMW := node.NewSecurityMiddleware(1000, 2000, 10*1024*1024, false)
@@ -143,92 +142,6 @@ func TestWSAttachHandshake(t *testing.T) {
 	}
 	if !tm.HasChild("transient-A") {
 		t.Errorf("tm.HasChild(transient-A) = false; child not registered")
-	}
-}
-
-// TestWSPutStoresLocallyAndAcks exercises the relay round-trip end-to-end:
-//   - Client sends PUT over WS
-//   - Substrate stores it (relayed-PUT enclave-peer fanout is exercised
-//     elsewhere via the existing HTTP gossip tests; we verify the local
-//     store side here)
-//   - Substrate sends an ACK over WS to the originator
-//
-// quorum=1 because the substrate is a single-node cluster — its local
-// store IS the quorum.
-func TestWSPutStoresLocallyAndAcks(t *testing.T) {
-	srv, cn, _, cleanup := newSubstrateTestServer(t)
-	defer cleanup()
-
-	client := dialWS(t, srv)
-	defer client.Close(gws.CloseNormalClosure, "")
-
-	ackCh := make(chan *gossip.Message, 1)
-	client.OnMessage(func(m *gossip.Message) {
-		if m.Type == gossip.MessageTypeAck {
-			ackCh <- m
-		}
-	})
-
-	// Hello + wait for welcome.
-	helloDone := make(chan struct{}, 1)
-	client.AddAttachmentHandler(func(msg *ws.AttachmentMessage) {
-		if msg.Type == ws.AttachmentTypeWelcome {
-			select {
-			case helloDone <- struct{}{}:
-			default:
-			}
-		}
-	})
-	if err := client.SendAttachment(ws.AttachmentTypeHello, ws.HelloPayload{
-		NodeID: "transient-A", Enclave: "default",
-		Capabilities: ws.Capabilities{Inbound: "false"},
-	}); err != nil {
-		t.Fatalf("hello: %v", err)
-	}
-	select {
-	case <-helloDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("no welcome for transient-A")
-	}
-
-	// PUT over WS.
-	put := &gossip.Message{
-		Type:      gossip.MessageTypePut,
-		From:      "transient-A",
-		Key:       "relayed-key",
-		Data:      []byte("relayed-value"),
-		TTL:       300,
-		Timestamp: time.Now(),
-		MessageID: "ws-put-1",
-	}
-	if err := client.SendGossip(put); err != nil {
-		t.Fatalf("send put: %v", err)
-	}
-
-	// Substrate should ACK back over WS.
-	select {
-	case ack := <-ackCh:
-		if ack.MessageID != "ws-put-1" {
-			t.Errorf("ack messageId: %q want ws-put-1", ack.MessageID)
-		}
-		if ack.Key != "relayed-key" {
-			t.Errorf("ack key: %q", ack.Key)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("no ACK received over WS")
-	}
-
-	// And the substrate's local store must contain the data — confirming
-	// the relayed write hit the existing PUT handler path.
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if data, ok := cn.Get("relayed-key"); ok && string(data) == "relayed-value" {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if data, ok := cn.Get("relayed-key"); !ok || string(data) != "relayed-value" {
-		t.Errorf("substrate store: data=%q ok=%v", data, ok)
 	}
 }
 

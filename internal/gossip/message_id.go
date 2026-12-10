@@ -22,8 +22,8 @@ const MessageIDLength = 2 * messageIDBytes
 // unchanged.
 //
 // The ID is opaque. It encodes nothing about the key, the node or the time,
-// and receivers only compare it for equality (dedup cache, pending writes,
-// ACK routes), so IDs from older nodes in other formats still work.
+// and receivers only compare it for equality (dedup cache, pending writes),
+// so IDs from older nodes in other formats still work.
 //
 // NewMessageID panics if the system random source fails. There is no
 // time-based fallback on purpose: a predictable or repeating ID would

@@ -164,8 +164,8 @@ their body HMAC in `X-Gossip-Signature`. WebSocket message signatures retain
 their existing wire fields.
 
 Every gossip message carries a `message_id`. Nodes treat it as an opaque
-string and only compare it for equality (duplicate suppression, ACK matching
-and reverse ACK routing). Current nodes generate 32 lowercase hex characters
+string and only compare it for equality (duplicate suppression and ACK
+matching). Current nodes generate 32 lowercase hex characters
 (128 random bits); older nodes used other formats, and those IDs are still
 accepted.
 

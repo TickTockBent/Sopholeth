@@ -210,8 +210,7 @@ check passes only when that matching `PONG` arrives before the next round. A
 consecutive failures evict the peer. A node rejects any message whose `to`
 names a different ID, so a process that restarted under a new ID, or a node
 advertising someone else's address, cannot answer for the old record. An ACK
-addressed elsewhere is never counted; a substrate may still relay it to the
-attached transient it names.
+addressed elsewhere is rejected the same way and never counted.
 
 A matched `PONG` shows which ID answers at that address. Any other ID in the
 peer table with the same address is stale, usually the ID the same process
@@ -230,19 +229,25 @@ root roles and recovery seeds while ordinary peer traffic continues. Advertised
 authorize ordinary peers or writes. See
 [signed discovery](discovery.md) for the wire format and current limits.
 
-WebSocket attachments carry the same gossip messages as HTTP. They let a
-transient use an outbound connection to participate without relying on direct
-inbound reachability. Public WebSocket participation remains disabled pending
-multi-substrate validation and safeguards; the testnet uses HTTP gossip.
+WebSocket attachments use the same message format as HTTP gossip. They let a
+transient that accepts no inbound connections still receive its enclave's
+writes: a substrate sends each `PUT` it receives through gossip down to the
+children in its own enclave, except the child named in the `PUT`'s `from`.
+Replication does not travel up the attachment. A transient's own writes and
+every ACK go over HTTP gossip, so a transient that its peers cannot reach
+over HTTP receives no ACKs, and a write of its own that needs more than the
+local copy for quorum reports 202. Sending a child's write up the attachment
+and routing its ACKs back down is not implemented (#153). Public WebSocket
+participation remains disabled pending multi-substrate validation and
+safeguards; the testnet uses HTTP gossip.
 
 Any transient may attach to a substrate and share topology, whatever enclave
-its hello names. Replication stays inside the enclave in both directions: a
-substrate sends writes only to children in its own enclave, and it drops
-`PUT` and `ACK` frames from a child in another enclave, whatever envelope
-carries them. Such a write is not stored, relayed into the substrate's
-enclave or acknowledged, and such an ACK is neither counted nor relayed to
-another child. The check honors the enclave the child declared; enclaves are
-replication scope, not authentication.
+its hello names. From a child, a substrate accepts topology frames only
+(`PING`, `PONG`, `SYNC`, `SYNC_REQUEST`). It drops a child's `PUT` and `ACK`
+frames, whatever envelope carries them and whatever enclave the child
+declared: such a write is not stored, forwarded or acknowledged, and such an
+ACK is not counted. Writes go down only to children whose declared enclave is
+the substrate's own; enclaves are replication scope, not authentication.
 
 Each node advertises whether it accepts children (`inbound` in its node
 information: `"true"`, `"false"`, or absent from older builds). When a

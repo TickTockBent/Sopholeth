@@ -742,61 +742,6 @@ func TestStopUnblocksSleep(t *testing.T) {
 	}
 }
 
-// ---- ACK routing (phase-4 prep) --------------------------------------
-
-func TestRecordAndLookupAckRoute(t *testing.T) {
-	p := newPair(t)
-	defer p.cleanupFn()
-	srv := p.serverConn(t)
-
-	m := NewManager(makeNode("substrate-1"), &fakePeerer{}, Options{Inbound: InboundTrue, MaxChildren: DefaultMaxChildren})
-	defer m.Stop()
-
-	m.RecordAckRoute("msg-1", srv, 5*time.Second)
-	if got := m.LookupAckRoute("msg-1"); got != srv {
-		t.Errorf("LookupAckRoute: got %v want %v", got, srv)
-	}
-	if got := m.LookupAckRoute("msg-unknown"); got != nil {
-		t.Errorf("LookupAckRoute(unknown): got %v want nil", got)
-	}
-}
-
-func TestAckRouteAutoEvicts(t *testing.T) {
-	p := newPair(t)
-	defer p.cleanupFn()
-	srv := p.serverConn(t)
-
-	m := NewManager(makeNode("substrate-1"), &fakePeerer{}, Options{Inbound: InboundTrue, MaxChildren: DefaultMaxChildren})
-	defer m.Stop()
-
-	m.RecordAckRoute("msg-1", srv, 80*time.Millisecond)
-	if got := m.LookupAckRoute("msg-1"); got != srv {
-		t.Fatalf("LookupAckRoute before TTL: got %v want %v", got, srv)
-	}
-	time.Sleep(200 * time.Millisecond)
-	if got := m.LookupAckRoute("msg-1"); got != nil {
-		t.Errorf("LookupAckRoute after TTL: got %v want nil", got)
-	}
-}
-
-func TestClearAckRoute(t *testing.T) {
-	p := newPair(t)
-	defer p.cleanupFn()
-	srv := p.serverConn(t)
-
-	m := NewManager(makeNode("substrate-1"), &fakePeerer{}, Options{Inbound: InboundTrue, MaxChildren: DefaultMaxChildren})
-	defer m.Stop()
-
-	m.RecordAckRoute("msg-1", srv, 5*time.Second)
-	if m.LookupAckRoute("msg-1") == nil {
-		t.Fatal("setup: route missing")
-	}
-	m.ClearAckRoute("msg-1")
-	if got := m.LookupAckRoute("msg-1"); got != nil {
-		t.Errorf("LookupAckRoute after Clear: got %v want nil", got)
-	}
-}
-
 // ---- child broadcast (phase-5 prep) ----------------------------------
 
 func TestBroadcastToChildren(t *testing.T) {
