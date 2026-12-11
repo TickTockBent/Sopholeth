@@ -249,8 +249,15 @@ func (cn *ClusterNode) CheckIsolationAndRecover(ctx context.Context) bool {
 	return false
 }
 
+// Stop stops gossip and then closes the local store, which ends its cleanup
+// worker and any stream subscriptions. Call it once, after the HTTP server
+// has stopped handing requests to this node.
 func (cn *ClusterNode) Stop() error {
-	return cn.protocol.Stop()
+	err := cn.protocol.Stop()
+	if closer, ok := cn.store.(interface{ Close() }); ok {
+		closer.Close()
+	}
+	return err
 }
 
 // IsRoot reports whether this node's advertised address is present in the
