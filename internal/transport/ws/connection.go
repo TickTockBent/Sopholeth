@@ -29,6 +29,13 @@ const (
 	// writeTimeout caps individual frame writes. Concurrent writes are
 	// serialized through writeMu.
 	writeTimeout = 10 * time.Second
+
+	// gossipQueueSize bounds how many gossip messages QueueGossip holds for
+	// one connection while its writer goroutine catches up. Queued entries
+	// are pointers to the caller's message, so one write fanned out to many
+	// children is held once, not once per child. A peer that falls this far
+	// behind is disconnected rather than allowed to stall the sender.
+	gossipQueueSize = 64
 )
 
 // Connection wraps a *websocket.Conn with the AttachmentMessage envelope,
@@ -42,6 +49,16 @@ type Connection struct {
 	writeMu   sync.Mutex
 	closeOnce sync.Once
 	closed    atomic.Bool
+
+	// done is closed once the connection is torn down, by either side. It
+	// stops the gossip writer goroutine.
+	done     chan struct{}
+	doneOnce sync.Once
+
+	// gossipQueue feeds the writer goroutine that QueueGossip starts on
+	// first use, so fan-out callers never wait on socket I/O.
+	gossipQueue chan *gossip.Message
+	writerOnce  sync.Once
 
 	missedPongs      atomic.Int32
 	heartbeatStop    chan struct{}
@@ -80,6 +97,8 @@ func newUnstartedConnection(ws *websocket.Conn, clusterSecret string) *Connectio
 		clusterSecret:   clusterSecret,
 		heartbeatStop:   make(chan struct{}),
 		heartbeatPeriod: HeartbeatInterval,
+		done:            make(chan struct{}),
+		gossipQueue:     make(chan *gossip.Message, gossipQueueSize),
 	}
 	ws.SetPongHandler(func(string) error {
 		c.missedPongs.Store(0)
@@ -200,6 +219,53 @@ func (c *Connection) SendGossip(msg *gossip.Message) error {
 	return c.SendAttachment(gossipTypeFor(msg.Type), messageToWire(msg))
 }
 
+// QueueGossip hands msg to this connection's writer goroutine and returns
+// without waiting for the socket, so one slow or half-open peer cannot hold
+// up the caller or the other peers it is fanning out to. Messages are written
+// in the order they are queued. msg must not be modified after it is queued.
+//
+// A full queue means the peer is not keeping up. Like an SSE subscriber that
+// falls behind, it is disconnected: the connection is terminated, its close
+// handlers run, and QueueGossip returns false. A transient that is dropped
+// this way reattaches and receives later writes. QueueGossip also returns
+// false on a closed connection.
+func (c *Connection) QueueGossip(msg *gossip.Message) bool {
+	if c.closed.Load() {
+		return false
+	}
+	c.writerOnce.Do(func() { go c.gossipWriter() })
+	select {
+	case c.gossipQueue <- msg:
+		return true
+	default:
+		logging.Warn("WebSocket to %q: send queue full (%d messages), disconnecting slow peer", c.RemoteNodeID(), gossipQueueSize)
+		c.Terminate()
+		return false
+	}
+}
+
+// gossipWriter drains gossipQueue until the connection is torn down. A failed
+// write leaves a WebSocket unusable, so it terminates the connection.
+func (c *Connection) gossipWriter() {
+	for {
+		select {
+		case <-c.done:
+			return
+		case msg := <-c.gossipQueue:
+			if err := c.SendGossip(msg); err != nil {
+				logging.Debug("WebSocket to %q: queued send failed, disconnecting: %v", c.RemoteNodeID(), err)
+				c.Terminate()
+				return
+			}
+		}
+	}
+}
+
+// markDone closes done exactly once.
+func (c *Connection) markDone() {
+	c.doneOnce.Do(func() { close(c.done) })
+}
+
 // SendAttachment marshals payload, signs it with the cluster secret when set,
 // and writes the framed envelope.
 func (c *Connection) SendAttachment(t AttachmentType, payload any) error {
@@ -303,6 +369,7 @@ func (c *Connection) Terminate() {
 func (c *Connection) closeWith(code int, reason string, force bool) {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
+		c.markDone()
 		c.closeHeartbeat()
 		if !force {
 			msg := websocket.FormatCloseMessage(code, reason)
@@ -335,6 +402,7 @@ func (c *Connection) readLoop() {
 				// local Close() already recorded the intent
 			}
 			c.closed.Store(true)
+			c.markDone()
 			c.closeHeartbeat()
 			_ = c.ws.Close()
 			c.fireClose(closeCode, closeReason)

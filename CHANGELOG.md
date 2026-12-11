@@ -38,6 +38,15 @@
   `BroadcastToEnclave` marks the message ID seen, across every quorum outcome
   including quorum-of-one; a child that also receives the write over HTTP
   gossip deduplicates it by message ID.
+- Stop a stalled WebSocket child from delaying writes. A substrate wrote to
+  each child inline, under a 10-second write deadline, inside the gossip
+  handler and now the client `PUT` path, so a child that stopped reading (a
+  suspended laptop, a half-open connection) held up every write and its
+  sibling children once its socket buffers filled. Each child connection now
+  has a bounded send queue (64 messages) drained by its own writer goroutine;
+  fan-out only queues. A child whose queue overflows or whose write fails is
+  disconnected and reattaches, the same policy as a `/v1/stream` subscriber
+  that falls behind.
 - Fix a data race in `Protocol.addPeer` when populating an unknown `inbound`
   claim. `addPeer` mutated `existing.Inbound` on the shared `*Node` pointer
   returned by `GetPeers`; it now replaces the map entry with a copy, matching

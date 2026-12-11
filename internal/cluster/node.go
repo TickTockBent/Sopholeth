@@ -375,7 +375,9 @@ func (cn *ClusterNode) Put(ctx context.Context, key string, data []byte, ttl tim
 	// Fan the write out to attached same-enclave transient children after
 	// BroadcastToEnclave marks its message ID seen, so any copy echoed back
 	// from the mesh is dropped as a duplicate. Runs for every quorum outcome,
-	// including quorum-of-one.
+	// including quorum-of-one. Like BroadcastToEnclave it only queues (each
+	// child has a bounded send queue), so a stalled child cannot delay the
+	// client's answer (#212).
 	if cn.childBroadcaster != nil {
 		cn.childBroadcaster.BroadcastToChildren(msg)
 	}

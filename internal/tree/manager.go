@@ -664,10 +664,12 @@ func AcceptFromChild(msgType gossip.MessageType) bool {
 }
 
 // BroadcastToChildren fans msg out to every attached child whose enclave
-// matches. Substrate uses this to deliver PUT replicas received from the
-// HTTP gossip mesh down to its attached transients, so transients see
-// other agents' writes in their local store. Errors from a single child do
-// not abort the broadcast — best-effort like HTTP gossip.
+// matches. A substrate uses this to deliver every PUT it accepts, from a
+// client or from the HTTP gossip mesh, down to its attached transients, so
+// transients see the enclave's writes in their local store. It only queues:
+// each child has its own bounded send queue and writer, so this never waits
+// on socket I/O. A child that is closed or too far behind misses the write
+// (too far behind also disconnects it) — best-effort like HTTP gossip.
 func (m *Manager) BroadcastToChildren(msg *gossip.Message) {
 	m.mu.Lock()
 	if len(m.children) == 0 {
@@ -696,8 +698,11 @@ func (m *Manager) BroadcastToChildren(msg *gossip.Message) {
 		if c.RemoteNodeID() == string(msg.From) {
 			continue
 		}
-		if err := c.SendGossip(msg); err != nil {
-			logging.Debug("BroadcastToChildren: send to %s failed: %v", c.RemoteNodeID(), err)
+		// Queue, don't send: the caller is a client PUT or an inbound gossip
+		// handler, and a stalled child must not delay it or its siblings.
+		// A child too far behind is disconnected and reattaches.
+		if !c.QueueGossip(msg) {
+			logging.Debug("BroadcastToChildren: dropped %s for child %s (closed or too slow)", msg.MessageID, c.RemoteNodeID())
 		}
 	}
 }

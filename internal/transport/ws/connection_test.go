@@ -788,3 +788,95 @@ func splitHostPort(t *testing.T, hostPort string) (string, int) {
 	}
 	return host, port
 }
+
+// ---- queued gossip sends -----------------------------------------------
+
+func TestQueueGossipDeliversInOrder(t *testing.T) {
+	server, client, cleanup := newPair(t, "")
+	defer cleanup()
+
+	received := make(chan string, 32)
+	client.OnMessage(func(m *gossip.Message) { received <- m.MessageID })
+
+	const messageCount = 20
+	for i := 0; i < messageCount; i++ {
+		id := "queued-" + strconv.Itoa(i)
+		if !server.QueueGossip(sampleMessage(func(m *gossip.Message) { m.MessageID = id })) {
+			t.Fatalf("QueueGossip(%s) = false on a healthy connection", id)
+		}
+	}
+	for i := 0; i < messageCount; i++ {
+		want := "queued-" + strconv.Itoa(i)
+		if got := waitOnMessage(t, received, 2*time.Second); got != want {
+			t.Fatalf("message %d: got %s, want %s", i, got, want)
+		}
+	}
+}
+
+func TestQueueGossipOnClosedConnectionReturnsFalse(t *testing.T) {
+	server, _, cleanup := newPair(t, "")
+	defer cleanup()
+	server.Close(websocket.CloseNormalClosure, "")
+	if server.QueueGossip(sampleMessage(nil)) {
+		t.Fatal("QueueGossip on a closed connection returned true")
+	}
+}
+
+// TestQueueGossipDisconnectsPeerThatStopsReading: a peer that never reads
+// fills the socket buffers, then the queue. QueueGossip must never block the
+// caller while that happens, and the slow peer must end up disconnected.
+func TestQueueGossipDisconnectsPeerThatStopsReading(t *testing.T) {
+	accepted := make(chan *Connection, 1)
+	srv := httptest.NewServer(Handler("", nil, func(c *Connection) { accepted <- c }))
+	defer srv.Close()
+
+	dialer := &websocket.Dialer{HandshakeTimeout: 2 * time.Second}
+	silentPeer, resp, err := dialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/ws", nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	defer silentPeer.Close() // never read from
+
+	var server *Connection
+	select {
+	case server = <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server side never accepted")
+	}
+	closedCh := make(chan struct{})
+	server.AddCloseHandler(func(int, string) { close(closedCh) })
+
+	payload := bytes.Repeat([]byte("x"), 64*1024)
+	start := time.Now()
+	rejected := false
+	for i := 0; i < 5000 && !rejected; i++ {
+		callStart := time.Now()
+		ok := server.QueueGossip(sampleMessage(func(m *gossip.Message) {
+			m.MessageID = "flood-" + strconv.Itoa(i)
+			m.Data = payload
+		}))
+		if elapsed := time.Since(callStart); elapsed > 500*time.Millisecond {
+			t.Fatalf("QueueGossip call %d blocked for %v", i, elapsed)
+		}
+		rejected = !ok
+		if !rejected {
+			// Give the writer a moment so the socket buffers, not only the
+			// queue, fill up before the queue overflows.
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if !rejected {
+		t.Fatalf("QueueGossip never reported a full queue after %v", time.Since(start))
+	}
+	if !server.IsClosed() {
+		t.Error("slow peer's connection is not closed after its queue overflowed")
+	}
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Error("close handlers never ran for the disconnected slow peer")
+	}
+}
