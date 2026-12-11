@@ -2,12 +2,15 @@ package dashboard
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -156,5 +159,150 @@ func TestNormalizeAddrsDropsGarbage(t *testing.T) {
 	}
 	if !out["10.0.0.1:18080"] || !out["10.0.0.2:18080"] {
 		t.Errorf("missing expected entries: %+v", out)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func jsonResponse(body string) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+// TestPollerWalkDoesNotDeadlockOnHostileLargeTopology verifies CLO-172 (#176):
+// a node advertising more peers than the old 256-slot channel buffer (and even
+// more than MaxVisitedNodes) must not wedge worker goroutines until timeout.
+func TestPollerWalkDoesNotDeadlockOnHostileLargeTopology(t *testing.T) {
+	// Build a seed advertising 1200 fabricated peers (exceeding both the old
+	// 256 queue cap and MaxVisitedNodes=1024).
+	seedPeers := make([]peerEntry, 0, 1200)
+	for i := range 1200 {
+		seedPeers = append(seedPeers, peerEntry{
+			ID:       fmt.Sprintf("fab-%d", i),
+			Address:  fmt.Sprintf("10.0.%d.%d", i/250, (i%250)+1),
+			HTTPPort: 8080,
+			Enclave:  "default",
+		})
+	}
+	seedTopoBytes, err := json.Marshal(topologyResponse{
+		NodeID:  "hostile-seed",
+		Enclave: "default",
+		Peers:   seedPeers,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedTopo := string(seedTopoBytes)
+
+	// Use 1 worker to maximize backpressure: with a bounded queue smaller than
+	// MaxVisitedNodes, the single worker deadlocks immediately while enqueuing
+	// the seed's peers.
+	p := NewPoller(1, 1*time.Second)
+	p.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/v1/topology":
+			if req.URL.Host == "10.99.0.1:8080" {
+				return jsonResponse(seedTopo), nil
+			}
+			return jsonResponse(fmt.Sprintf(`{"node_id":%q,"enclave":"default","peers":[]}`, req.URL.Host)), nil
+		case "/v1/status":
+			return jsonResponse(`{"node_id":"","enclave":"default","uptime":"1m","memory":{"alloc":0},"goroutines":1}`), nil
+		case "/v1/metrics":
+			return jsonResponse(""), nil
+		default:
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	results := p.Walk(ctx, []string{"10.99.0.1:8080"})
+	if ctx.Err() != nil {
+		t.Fatalf("Walk timed out instead of completing cleanly: %v", ctx.Err())
+	}
+	if len(results) != MaxVisitedNodes {
+		t.Fatalf("expected exactly MaxVisitedNodes (%d) results, got %d", MaxVisitedNodes, len(results))
+	}
+}
+
+// TestPollerWalkHandlesAllInvalidSeedsWithoutHanging verifies that when seeds
+// are non-empty but none parses as host:port, Walk returns immediately rather
+// than blocking workers forever on an unclosed queue.
+func TestPollerWalkHandlesAllInvalidSeedsWithoutHanging(t *testing.T) {
+	p := NewPoller(4, 1*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	done := make(chan map[string]pollResult, 1)
+	go func() {
+		done <- p.Walk(ctx, []string{"not-a-hostport", "https://example.com"})
+	}()
+
+	select {
+	case results := <-done:
+		if len(results) != 0 {
+			t.Fatalf("expected 0 results for invalid seeds, got %d", len(results))
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Walk hung on invalid seeds")
+	}
+}
+
+// TestPollerWalkCancelsCleanlyDuringEnqueue verifies that cancelling ctx while
+// workers are discovering and enqueuing peers exits promptly without leaking
+// goroutines or panicking on queue close.
+func TestPollerWalkCancelsCleanlyDuringEnqueue(t *testing.T) {
+	peers := make([]peerEntry, 0, 400)
+	for i := range 400 {
+		peers = append(peers, peerEntry{
+			ID:       fmt.Sprintf("peer-%d", i),
+			Address:  fmt.Sprintf("10.1.%d.%d", i/250, (i%250)+1),
+			HTTPPort: 8080,
+			Enclave:  "default",
+		})
+	}
+	topoBytes, err := json.Marshal(topologyResponse{NodeID: "seed", Enclave: "default", Peers: peers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	topo := string(topoBytes)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var seen atomic.Int32
+
+	p := NewPoller(8, 2*time.Second)
+	p.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if seen.Add(1) >= 5 {
+			cancel()
+		}
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		switch req.URL.Path {
+		case "/v1/topology":
+			return jsonResponse(topo), nil
+		case "/v1/status":
+			return jsonResponse(`{"node_id":"","enclave":"default","uptime":"1m","memory":{"alloc":0},"goroutines":1}`), nil
+		default:
+			return jsonResponse(""), nil
+		}
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = p.Walk(ctx, []string{"10.99.0.1:8080"})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Walk did not exit promptly after context cancellation")
 	}
 }

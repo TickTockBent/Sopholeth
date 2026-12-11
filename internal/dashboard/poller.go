@@ -135,24 +135,39 @@ func NewPoller(workers int, requestTimeout time.Duration) *Poller {
 // either ID or address are coalesced. This matches how the cluster itself
 // reasons about identity (id is authoritative once known).
 func (p *Poller) Walk(ctx context.Context, seeds []string) map[string]pollResult {
-	if len(seeds) == 0 {
+	if len(seeds) == 0 || ctx.Err() != nil {
 		return map[string]pollResult{}
 	}
 
-	queue := make(chan nodeAddr, 256)
+	// Size the queue to MaxVisitedNodes: visited caps total enqueues across the
+	// entire walk at MaxVisitedNodes, so sending under mu can never block and
+	// worker goroutines cannot deadlock each other when a node advertises many
+	// peers (#176).
+	queue := make(chan nodeAddr, MaxVisitedNodes)
 	results := make(chan pollResult, 64)
 
 	var (
-		mu      sync.Mutex
-		visited = map[string]bool{} // keyed by host:port
-		pending int
+		mu          sync.Mutex
+		visited     = map[string]bool{} // keyed by host:port
+		pending     int
+		queueClosed bool
 	)
+
+	closeQueueLocked := func() {
+		if !queueClosed {
+			queueClosed = true
+			close(queue)
+		}
+	}
 
 	enqueue := func(a nodeAddr) {
 		key := a.HostPort()
 		mu.Lock()
+		defer mu.Unlock()
+		if queueClosed || ctx.Err() != nil {
+			return
+		}
 		if visited[key] {
-			mu.Unlock()
 			return
 		}
 		if len(visited) >= MaxVisitedNodes {
@@ -160,16 +175,15 @@ func (p *Poller) Walk(ctx context.Context, seeds []string) map[string]pollResult
 			// usually means a node served fabricated peer entries.
 			// Silently dropping is the right move — the orchestrator
 			// publishes the partial graph and the cycle continues.
-			mu.Unlock()
 			return
 		}
 		visited[key] = true
 		pending++
-		mu.Unlock()
-		select {
-		case queue <- a:
-		case <-ctx.Done():
-		}
+		// Safe while holding mu: cap(queue) == MaxVisitedNodes and at most
+		// MaxVisitedNodes entries are ever added to visited, so this send
+		// never blocks. Keeping pending++ and the send atomic under mu also
+		// guarantees pending stays exact when ctx is cancelled mid-walk (#176).
+		queue <- a
 	}
 
 	// Seed the queue with placeholder addresses; the ID is filled in by
@@ -180,6 +194,13 @@ func (p *Poller) Walk(ctx context.Context, seeds []string) map[string]pollResult
 			continue
 		}
 		enqueue(nodeAddr{Host: host, HTTPPort: port})
+	}
+
+	mu.Lock()
+	empty := pending == 0
+	mu.Unlock()
+	if empty {
+		return map[string]pollResult{}
 	}
 
 	var workersWg sync.WaitGroup
@@ -196,28 +217,33 @@ func (p *Poller) Walk(ctx context.Context, seeds []string) map[string]pollResult
 						return
 					}
 					res := p.pollOne(ctx, addr)
+					delivered := false
 					select {
 					case results <- res:
+						delivered = true
 					case <-ctx.Done():
-						return
 					}
-					for _, peer := range res.peers {
-						if peer.Address == "" || peer.HTTPPort == 0 {
-							continue
+					if delivered {
+						for _, peer := range res.peers {
+							if peer.Address == "" || peer.HTTPPort == 0 {
+								continue
+							}
+							enqueue(nodeAddr{
+								ID:       peer.ID,
+								Host:     peer.Address,
+								HTTPPort: peer.HTTPPort,
+								Enclave:  peer.Enclave,
+							})
 						}
-						enqueue(nodeAddr{
-							ID:       peer.ID,
-							Host:     peer.Address,
-							HTTPPort: peer.HTTPPort,
-							Enclave:  peer.Enclave,
-						})
 					}
 					mu.Lock()
 					pending--
 					done := pending == 0
-					mu.Unlock()
 					if done {
-						close(queue)
+						closeQueueLocked()
+					}
+					mu.Unlock()
+					if done || !delivered {
 						return
 					}
 				}
