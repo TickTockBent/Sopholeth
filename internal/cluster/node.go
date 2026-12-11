@@ -47,9 +47,10 @@ type ClusterNode struct {
 	// re-bootstrap doesn't make sense).
 	seedProvider func() []string
 
-	// childBroadcaster, when set, receives every new valid relayed PUT,
-	// whether or not the local store kept it (#163), so it can fan the
-	// replica out to attached transients (#135). Nil outside substrate mode.
+	// childBroadcaster, when set, receives every accepted client write and
+	// every new valid relayed PUT (whether or not the local store kept a
+	// relayed copy, #163), so it can fan replicas out to attached transients
+	// (#135). Nil outside substrate mode.
 	childBroadcaster ChildBroadcaster
 
 	// relayMetrics is nil until Start enables Prometheus metrics.
@@ -369,6 +370,16 @@ func (cn *ClusterNode) Put(ctx context.Context, key string, data []byte, ttl tim
 	logging.Debug("[%s] Broadcasting PUT for key %s to enclave peers", cn.localNode.ID, key)
 	if err := cn.protocol.BroadcastToEnclave(msg); err != nil {
 		logging.Warn("[%s] Failed to broadcast write to enclave: %v", cn.localNode.ID, err)
+	}
+
+	// Fan the write out to attached same-enclave transient children after
+	// BroadcastToEnclave marks its message ID seen, so any copy echoed back
+	// from the mesh is dropped as a duplicate. Runs for every quorum outcome,
+	// including quorum-of-one. Like BroadcastToEnclave it only queues (each
+	// child has a bounded send queue), so a stalled child cannot delay the
+	// client's answer (#212).
+	if cn.childBroadcaster != nil {
+		cn.childBroadcaster.BroadcastToChildren(msg)
 	}
 
 	// The local write is the first confirmation; a quorum of one is met now

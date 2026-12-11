@@ -425,14 +425,17 @@ func (o *Orchestrator) cycle(ctx context.Context) {
 	if len(results) == 0 {
 		o.metrics.pollsFailedTotal.Inc()
 		// Don't overwrite a populated snapshot with an empty one — keep
-		// serving the last-known graph with stale=true.
+		// serving the last-known graph with stale=true. Copy before setting
+		// Stale so HTTP handlers encoding prior never race on it (#157).
 		if prior := o.snapshot.Load(); prior != nil && len(prior.Nodes) > 0 {
-			prior.Stale = true
-			o.snapshot.Store(prior)
+			stale := *prior
+			stale.Stale = true
+			o.snapshot.Store(&stale)
 			return
 		}
 	}
 
+	snap.Canonicalize()
 	o.metrics.nodesUnreachable.Set(float64(unreachableNodes))
 	o.lastSuccessfulPoll.Store(time.Now().Unix())
 	o.snapshot.Store(snap)

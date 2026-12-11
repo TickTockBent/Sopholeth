@@ -215,6 +215,115 @@ func TestWSReceivePathFanout(t *testing.T) {
 	}
 }
 
+// TestWSClientPutOnSubstrateFansOutToSameEnclaveChildren verifies that a write
+// a client submits directly to a substrate (HTTP PUT → ClusterNode.Put) reaches
+// attached children in the substrate's enclave, does not reach cross-enclave
+// children, and is stored once if a child receives the same write both down the
+// WS attachment and over HTTP gossip.
+func TestWSClientPutOnSubstrateFansOutToSameEnclaveChildren(t *testing.T) {
+	srv, _, _, cleanup := newSubstrateTestServer(t)
+	defer cleanup()
+
+	sameEnclave := attachRawChild(t, srv, "transient-same", "default")
+	defer sameEnclave.Close(gws.CloseNormalClosure, "")
+	samePuts := make(chan *gossip.Message, 2)
+	sameEnclave.OnMessage(func(m *gossip.Message) {
+		if m.Type == gossip.MessageTypePut {
+			samePuts <- m
+		}
+	})
+
+	crossEnclave := attachRawChild(t, srv, "transient-cross", "other-enclave")
+	defer crossEnclave.Close(gws.CloseNormalClosure, "")
+	crossPuts := make(chan *gossip.Message, 2)
+	crossEnclave.OnMessage(func(m *gossip.Message) {
+		if m.Type == gossip.MessageTypePut {
+			crossPuts <- m
+		}
+	})
+
+	req, err := http.NewRequest(http.MethodPut, srv.URL+"/v1/data/substrate-client-key", strings.NewReader("from-client"))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("X-TTL", "600")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("HTTP PUT: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("HTTP PUT status = %d, want 201", resp.StatusCode)
+	}
+
+	var received *gossip.Message
+	select {
+	case received = <-samePuts:
+	case <-time.After(2 * time.Second):
+		t.Fatal("same-enclave child never received substrate client PUT")
+	}
+	if received.From != "substrate-1" {
+		t.Errorf("From = %q, want substrate-1", received.From)
+	}
+	if received.Key != "substrate-client-key" {
+		t.Errorf("Key = %q, want substrate-client-key", received.Key)
+	}
+	if string(received.Data) != "from-client" {
+		t.Errorf("Data = %q, want from-client", received.Data)
+	}
+	if received.TTL != 600 {
+		t.Errorf("TTL = %d, want 600", received.TTL)
+	}
+	if received.MessageID == "" {
+		t.Error("MessageID is empty")
+	}
+
+	select {
+	case leaked := <-crossPuts:
+		t.Fatalf("cross-enclave child received substrate client PUT: %+v", leaked)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// A child that receives the same write down its WS pipe and again via HTTP
+	// gossip must store it only once (deduped by MessageID).
+	childNode := cluster.NewClusterNode("transient-same", "127.0.0.1", 0, 0, 1, 0, 2*time.Second, "", "default")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := childNode.Start(ctx, nil); err != nil {
+		t.Fatalf("start child node: %v", err)
+	}
+	defer childNode.Stop()
+
+	_, sub, err := childNode.Subscribe()
+	if err != nil {
+		t.Fatalf("subscribe child store: %v", err)
+	}
+	defer sub.Close()
+
+	if err := childNode.HandleGossipMessage(received); err != nil {
+		t.Fatalf("first arrival (WS): %v", err)
+	}
+	// Simulate second arrival over HTTP gossip with the same MessageID.
+	duplicate := *received
+	if err := childNode.HandleGossipMessage(&duplicate); err != nil {
+		t.Fatalf("second arrival (HTTP gossip): %v", err)
+	}
+
+	select {
+	case ev := <-sub.Events():
+		if ev.Kind != "put" || ev.Entry.Key != "substrate-client-key" {
+			t.Fatalf("unexpected first store event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("child store did not record the write")
+	}
+	select {
+	case extra := <-sub.Events():
+		t.Fatalf("duplicate arrival caused a second store write: %+v", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
 // TestWSRejectIfTransient verifies that nodes with inbound=false return
 // 404 on /v1/ws — transients shouldn't expose the endpoint at all.
 func TestWSRejectIfTransient(t *testing.T) {

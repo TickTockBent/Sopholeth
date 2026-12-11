@@ -323,15 +323,15 @@ func (p *Protocol) addPeer(node *Node) bool {
 		return false
 	}
 
-	copy := *node
-	if copy.Enclave == "" {
-		copy.Enclave = "default"
+	peerCopy := *node
+	if peerCopy.Enclave == "" {
+		peerCopy.Enclave = "default"
 	}
-	origin, err := copy.Origin()
+	origin, err := peerCopy.Origin()
 	if err != nil {
 		return false
 	}
-	binding := PeerBinding{Origin: origin, Enclave: copy.Enclave}
+	binding := PeerBinding{Origin: origin, Enclave: peerCopy.Enclave}
 	p.peersMutex.Lock()
 	if root, pinned := p.rootBindings[node.ID]; pinned && root != binding {
 		p.peersMutex.Unlock()
@@ -340,12 +340,16 @@ func (p *Protocol) addPeer(node *Node) bool {
 	}
 	if existing := p.peers[node.ID]; existing != nil {
 		existingOrigin, _ := existing.Origin()
-		matches := existingOrigin == origin && existing.Enclave == copy.Enclave
+		matches := existingOrigin == origin && existing.Enclave == peerCopy.Enclave
 		// A record first learned from an older build has no inbound claim;
 		// take one from a later advertisement of the same route. A known
 		// claim is not overwritten, since relays may carry stale copies.
-		if matches && existing.Inbound == "" && copy.Inbound != "" {
-			existing.Inbound = copy.Inbound
+		// Replace rather than mutate: callers holding a GetPeers snapshot
+		// read *Node fields without peersMutex (same rule as SetRootBindings).
+		if matches && existing.Inbound == "" && peerCopy.Inbound != "" {
+			updated := *existing
+			updated.Inbound = peerCopy.Inbound
+			p.peers[node.ID] = &updated
 		}
 		p.peersMutex.Unlock()
 		if !matches {
@@ -353,7 +357,7 @@ func (p *Protocol) addPeer(node *Node) bool {
 		}
 		return matches
 	}
-	p.peers[node.ID] = &copy
+	p.peers[node.ID] = &peerCopy
 	delete(p.peerFailures, node.ID) // reset failure counter on (re-)add
 	delete(p.pendingProbes, node.ID)
 	peerCount := len(p.peers)

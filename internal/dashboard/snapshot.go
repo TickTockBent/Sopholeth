@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 )
@@ -133,13 +134,17 @@ func LoadSnapshot(dir string) (*Snapshot, error) {
 // the prior snapshot intact. 0644 perms because the contents are
 // public-info-equivalent (they are what the dashboard serves anyway).
 //
-// Canonicalizes before writing so disk diffs and roundtrips are stable.
+// Canonicalizes a copy before writing so disk diffs and roundtrips are stable
+// without mutating a snapshot that HTTP handlers may concurrently encode (#157).
 func SaveSnapshot(dir string, s *Snapshot) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("mkdir state dir %s: %w", dir, err)
 	}
-	s.Canonicalize()
-	payload, err := json.MarshalIndent(s, "", "  ")
+	copySnap := *s
+	copySnap.Nodes = slices.Clone(s.Nodes)
+	copySnap.Edges = slices.Clone(s.Edges)
+	copySnap.Canonicalize()
+	payload, err := json.MarshalIndent(&copySnap, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal snapshot: %w", err)
 	}

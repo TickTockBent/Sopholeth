@@ -2,6 +2,8 @@ package gossip
 
 import (
 	"encoding/json"
+	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -80,5 +82,46 @@ func TestAddPeerFillsUnknownInboundOnly(t *testing.T) {
 	p.addPeer(&stale)
 	if got := peerByID(p, "peer").Inbound; got != "true" {
 		t.Errorf("known claim overwritten by a later advertisement: %q", got)
+	}
+}
+
+// TestAddPeerInboundUpdateDoesNotRaceReaders: GetPeers returns peer pointers
+// after releasing peersMutex. Filling in an unknown Inbound claim must replace
+// the map entry with a copy rather than mutating the shared *Node in place
+// (matching SetRootBindings).
+func TestAddPeerInboundUpdateDoesNotRaceReaders(t *testing.T) {
+	p, _ := newTestProtocol()
+
+	const iterations = 200
+	for i := range iterations {
+		id := NodeID(fmt.Sprintf("peer-%d", i))
+		base := Node{ID: id, Address: "127.0.0.1", Port: 9090, HTTPPort: 8080 + i, Enclave: "default"}
+		unknown := base
+		p.addPeer(&unknown)
+
+		snapshot := p.GetPeers()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			for _, peer := range snapshot {
+				_ = peer.Inbound
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			claimed := base
+			claimed.Inbound = "true"
+			p.addPeer(&claimed)
+		}()
+		close(start)
+		wg.Wait()
+
+		if got := peerByID(p, id).Inbound; got != "true" {
+			t.Fatalf("peer %s inbound = %q, want true", id, got)
+		}
 	}
 }
