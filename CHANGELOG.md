@@ -31,6 +31,17 @@
 
 ### Replication
 
+- Fan a substrate's own client writes out to its attached WebSocket children.
+  Previously, `ClusterNode.Put` offered direct client writes (HTTP `PUT` and
+  MCP `store`) to HTTP enclave peers only, while only gossip-relayed writes
+  reached attached children. `Put` now calls the child broadcaster after
+  `BroadcastToEnclave` marks the message ID seen, across every quorum outcome
+  including quorum-of-one; a child that also receives the write over HTTP
+  gossip deduplicates it by message ID.
+- Fix a data race in `Protocol.addPeer` when populating an unknown `inbound`
+  claim. `addPeer` mutated `existing.Inbound` on the shared `*Node` pointer
+  returned by `GetPeers`; it now replaces the map entry with a copy, matching
+  `SetRootBindings`.
 - Remove the unused WebSocket relay path and reverse ACK routing (#153). A
   substrate recorded a route for each `PUT` a child sent up its attachment
   and wrote the matching ACKs back down it, but no node ever sent a write up
@@ -353,6 +364,23 @@
   private networks, explicit dashboard seeds, and disposable test keys remain
   supported. Require an independently recorded authority fingerprint before
   publishing version-tagged node images.
+
+### Dashboard
+
+- Publish dashboard snapshots immutably (#157). On an empty poll cycle, the
+  orchestrator mutated `prior.Stale = true` in place on the `*Snapshot`
+  pointer being concurrently encoded by `/api/snapshot`, and `SaveSnapshot`
+  sorted the published snapshot's slices in place. Stale fallback now publishes
+  a copy, `cycle` canonicalizes before storing, and `SaveSnapshot` canonicalizes
+  a cloned copy.
+- Prevent the dashboard topology BFS walk from deadlocking or hanging (#176).
+  Workers previously enqueued discovered peers into a 256-slot channel while
+  `MaxVisitedNodes` allowed 1024 visits, wedging the cycle until timeout when
+  a node advertised >256 peers; cancelling `ctx` mid-enqueue could leave
+  `pending` above zero, and an all-invalid seed list hung workers until timeout.
+  `Poller.Walk` now sizes the queue to `MaxVisitedNodes`, performs the visit
+  check, `pending++`, and non-blocking send atomically under the mutex, guards
+  queue closure, and returns immediately when no valid seeds are enqueued.
 
 ### Live stream
 
