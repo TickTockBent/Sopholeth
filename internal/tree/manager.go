@@ -10,8 +10,12 @@
 // loop tries goodbye-supplied alternatives → cached topology → seed list, with
 // exponential backoff between full cycles.
 //
-// Relay forwarding (substrate fans out child PUTs to enclave peers) and ACK
-// reverse-routing land in subsequent phases.
+// Replication traffic crosses an attachment in one direction only: a
+// substrate fans the PUTs it receives down to the children in its enclave
+// (BroadcastToChildren). Nothing travels up. A transient's own writes and
+// every ACK go over HTTP gossip, and a substrate drops any PUT or ACK frame a
+// child sends (AcceptFromChild). Relaying a child's write up the pipe and
+// routing its ACKs back down is not implemented; it is parked in #153.
 package tree
 
 import (
@@ -141,14 +145,6 @@ type Manager struct {
 	// wiring its own OnMessage.
 	parentDispatch func(*gossip.Message)
 
-	// ackRoutes tracks (messageId → child connection) for PUTs relayed
-	// through this substrate. When an enclave peer ACKs a relayed PUT, the
-	// substrate forwards the ACK back through ackRoutes[messageId] so the
-	// originating transient observes quorum confirmation. Entries are
-	// evicted by ackRouteTimers or explicit ClearAckRoute.
-	ackRoutes      map[string]*ws.Connection
-	ackRouteTimers map[string]*time.Timer
-
 	stopOnce   sync.Once
 	stopping   atomic.Bool
 	stopCh     chan struct{}
@@ -170,8 +166,6 @@ func NewManager(local *gossip.Node, peers Peerer, opts Options) *Manager {
 		opts:           opts,
 		dialer:         opts.Dialer,
 		children:       make(map[string]*ws.Connection),
-		ackRoutes:      make(map[string]*ws.Connection),
-		ackRouteTimers: make(map[string]*time.Timer),
 		stopCh:         make(chan struct{}),
 		stopCtx:        stopCtx,
 		stopCancel:     stopCancel,
@@ -653,63 +647,20 @@ func (m *Manager) sleep(d time.Duration) bool {
 	}
 }
 
-// RecordAckRoute remembers that messageID's ACK should be forwarded back to
-// conn when it arrives. The mapping is auto-evicted after ttl; call
-// ClearAckRoute on quorum success to free the entry sooner.
-func (m *Manager) RecordAckRoute(messageID string, conn *ws.Connection, ttl time.Duration) {
-	m.mu.Lock()
-	if existing, ok := m.ackRouteTimers[messageID]; ok {
-		existing.Stop()
+// AcceptFromChild reports whether a gossip frame from an attached child may
+// enter this node's cluster handler. Only topology frames may: PING, PONG,
+// SYNC and SYNC_REQUEST, from a child of any enclave. PUT, ACK and any type
+// added later are replication traffic, which a substrate sends down to its
+// children and never takes from them, so such a frame is dropped whatever
+// enclave the child declared. That keeps a cross-enclave child out of this
+// node's replication as well (#173).
+func AcceptFromChild(msgType gossip.MessageType) bool {
+	switch msgType {
+	case gossip.MessageTypePing, gossip.MessageTypePong,
+		gossip.MessageTypeSync, gossip.MessageTypeSyncRequest:
+		return true
 	}
-	m.ackRoutes[messageID] = conn
-	m.ackRouteTimers[messageID] = time.AfterFunc(ttl, func() {
-		m.mu.Lock()
-		delete(m.ackRoutes, messageID)
-		delete(m.ackRouteTimers, messageID)
-		m.mu.Unlock()
-	})
-	m.mu.Unlock()
-}
-
-// LookupAckRoute returns the child connection that should receive an ACK for
-// messageID, or nil if no route exists (PUT was not relayed through here).
-func (m *Manager) LookupAckRoute(messageID string) *ws.Connection {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.ackRoutes[messageID]
-}
-
-// RouteAck satisfies cluster.AckRouter. If ack.MessageID is in the routing
-// table, the ack is written to that child's WS pipe and the route is cleared
-// (an originator gets at most one ACK from this substrate per write). Returns
-// true if the ACK was routed.
-func (m *Manager) RouteAck(ack *gossip.Message) bool {
-	conn := m.LookupAckRoute(ack.MessageID)
-	if conn == nil || conn.IsClosed() {
-		return false
-	}
-	if err := conn.SendGossip(ack); err != nil {
-		logging.Debug("RouteAck: send to %s failed: %v", conn.RemoteNodeID(), err)
-		return false
-	}
-	// Don't ClearAckRoute on success — the substrate's own ACK is the first
-	// of potentially several, and the originating transient may still need
-	// later ACKs routed (e.g., for quorum > 1). The route auto-evicts after
-	// RecordAckRoute's TTL.
-	return true
-}
-
-// ClearAckRoute removes the ACK route for messageID and stops its eviction
-// timer. Called by the cluster layer when the originator has accumulated
-// enough ACKs for quorum, or when the message times out from the write side.
-func (m *Manager) ClearAckRoute(messageID string) {
-	m.mu.Lock()
-	if t, ok := m.ackRouteTimers[messageID]; ok {
-		t.Stop()
-		delete(m.ackRouteTimers, messageID)
-	}
-	delete(m.ackRoutes, messageID)
-	m.mu.Unlock()
+	return false
 }
 
 // BroadcastToChildren fans msg out to every attached child whose enclave
@@ -717,25 +668,6 @@ func (m *Manager) ClearAckRoute(messageID string) {
 // HTTP gossip mesh down to its attached transients, so transients see
 // other agents' writes in their local store. Errors from a single child do
 // not abort the broadcast — best-effort like HTTP gossip.
-// AcceptFromChild reports whether a gossip frame from an attached child
-// may enter this node's cluster handler (#173). Every child shares
-// topology, so PING, PONG, SYNC and SYNC_REQUEST are always accepted.
-// Anything else (PUT, ACK, or a type added later) is replication traffic
-// and is accepted only from a child in this node's enclave: a PUT from a
-// cross-enclave child must not be stored, relayed into the enclave or
-// ACKed, and its ACKs must not be counted or relayed. Enclaves are
-// replication scope, not authentication; this honors the enclave the
-// child declared in its hello, normalized there, as BroadcastToChildren
-// does in the other direction.
-func (m *Manager) AcceptFromChild(conn *ws.Connection, msgType gossip.MessageType) bool {
-	switch msgType {
-	case gossip.MessageTypePing, gossip.MessageTypePong,
-		gossip.MessageTypeSync, gossip.MessageTypeSyncRequest:
-		return true
-	}
-	return conn.RemoteEnclave() == m.local.Enclave
-}
-
 func (m *Manager) BroadcastToChildren(msg *gossip.Message) {
 	m.mu.Lock()
 	if len(m.children) == 0 {
@@ -847,11 +779,6 @@ func (m *Manager) Stop() {
 		parent := m.parent
 		m.parent = nil
 		m.children = make(map[string]*ws.Connection)
-		for _, t := range m.ackRouteTimers {
-			t.Stop()
-		}
-		m.ackRoutes = make(map[string]*ws.Connection)
-		m.ackRouteTimers = make(map[string]*time.Timer)
 		m.mu.Unlock()
 		if parent != nil && !parent.IsClosed() {
 			parent.Close(1000, "shutting down")

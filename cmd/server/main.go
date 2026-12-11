@@ -218,8 +218,8 @@ func main() {
 
 	// Tree manager owns substrate-transient attachment state. Substrate
 	// nodes (NODE_INBOUND=true) accept inbound WS attachments and act as
-	// AckRouter + ChildBroadcaster for the cluster node. Transients
-	// (default, NODE_INBOUND=false) attach outbound after bootstrap.
+	// ChildBroadcaster for the cluster node. Transients (default,
+	// NODE_INBOUND=false) attach outbound after bootstrap.
 	maxChildren := envInt("NODE_MAX_CHILDREN", tree.DefaultMaxChildren)
 	treeMgr := tree.NewManager(
 		&gossip.Node{
@@ -234,7 +234,6 @@ func main() {
 			ClusterSecret: clusterSecret,
 		},
 	)
-	clusterNode.SetAckRouter(treeMgr)
 	clusterNode.SetChildBroadcaster(treeMgr)
 
 	// Wire the parent-side gossip dispatch on the tree manager. Attach()
@@ -889,10 +888,10 @@ type clusterPeerer struct{ cn *cluster.ClusterNode }
 func (c clusterPeerer) GetPeers() []*gossip.Node { return c.cn.Topology() }
 
 // wsHandler accepts an incoming substrate-transient WebSocket attachment.
-// The first non-control frame must be a hello; subsequent gossip-typed
-// frames are dispatched to clusterNode.HandleGossipMessage, with PUTs
-// recording an ACK route so the substrate can forward the enclave-peer
-// ACKs back through the WS pipe to the originating child.
+// The first non-control frame must be a hello. After that the child may
+// send topology frames, which are dispatched to
+// clusterNode.HandleGossipMessage; PUT and ACK frames from a child are
+// dropped. Writes flow down the pipe only (tree.Manager.BroadcastToChildren).
 //
 // All routing decisions are driven by treeManager.HandleHello — if the
 // substrate is at capacity or attachments are disabled, the manager sends
@@ -910,8 +909,8 @@ func (s *HTTPServer) wsHandler(w http.ResponseWriter, r *http.Request) {
 	wsHandler.ServeHTTP(w, r)
 }
 
-// bindWSConnection sets up the gossip dispatch + ACK-route recording on a
-// freshly accepted child connection. Called from ws.Handler's onAccept.
+// bindWSConnection sets up the gossip dispatch on a freshly accepted child
+// connection. Called from ws.Handler's onAccept.
 func (s *HTTPServer) bindWSConnection(conn *ws.Connection) {
 	// One-shot hello handler: install the gossip dispatch only after a
 	// valid hello arrives. Until then ignore everything (matches the TS
@@ -935,19 +934,16 @@ func (s *HTTPServer) bindWSConnection(conn *ws.Connection) {
 			// scheduling close. Bail.
 			return
 		}
-		// Dispatch any subsequent gossip frame into the cluster handler.
-		// Recording the ACK route happens for PUTs so the substrate can
-		// reverse-route ACKs back through this pipe. A cross-enclave child
-		// shares topology only; its PUT and ACK frames are dropped here,
-		// whatever envelope carried them (#173).
+		// Dispatch the child's topology frames into the cluster handler. A
+		// child sends no replication traffic up the pipe: its PUT and ACK
+		// frames are dropped here, whatever enclave it declared and whatever
+		// envelope carried them (#173). Its own writes and ACKs use HTTP
+		// gossip.
 		conn.OnMessage(func(gmsg *gossip.Message) {
-			if !s.treeManager.AcceptFromChild(conn, gmsg.Type) {
-				logging.Debug("WS gossip handler: dropped %s from %s child %s (substrate enclave %s)",
-					gmsg.Type, conn.RemoteEnclave(), conn.RemoteNodeID(), s.clusterNode.Enclave())
+			if !tree.AcceptFromChild(gmsg.Type) {
+				logging.Debug("WS gossip handler: dropped %s from child %s (enclave %s): a child may send topology frames only",
+					gmsg.Type, conn.RemoteNodeID(), conn.RemoteEnclave())
 				return
-			}
-			if gmsg.Type == gossip.MessageTypePut {
-				s.treeManager.RecordAckRoute(gmsg.MessageID, conn, s.clusterNode.WriteTimeout())
 			}
 			if err := s.clusterNode.HandleGossipMessage(gmsg); err != nil {
 				logging.Debug("WS gossip handler: %v", err)

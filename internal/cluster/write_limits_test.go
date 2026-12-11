@@ -14,11 +14,9 @@ import (
 )
 
 type writeObserver struct {
-	acks      int
 	forwarded []*gossip.Message
 }
 
-func (o *writeObserver) RouteAck(*gossip.Message) bool         { o.acks++; return true }
 func (o *writeObserver) BroadcastToChildren(m *gossip.Message) { o.forwarded = append(o.forwarded, m) }
 
 func TestConfiguredWriteLimits(t *testing.T) {
@@ -29,10 +27,10 @@ func TestConfiguredWriteLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := &writeObserver{}
-	cn.SetAckRouter(o)
 	cn.SetChildBroadcaster(o)
 
-	// Rejections must have no storage, ACK, forwarding, or dedup side effects.
+	// Rejections must have no storage, forwarding, or dedup side effects. An
+	// ACK is queued only after a successful store, so no store means no ACK.
 	for _, tc := range []struct {
 		key  string
 		data []byte
@@ -45,18 +43,18 @@ func TestConfiguredWriteLimits(t *testing.T) {
 			t.Fatalf("local admission: %v, want %v", err, tc.want)
 		}
 		msg := &gossip.Message{Type: gossip.MessageTypePut, From: "stranger", Key: tc.key, Data: tc.data, TTL: 3600, MessageID: "retry-" + tc.key}
-		beforeACK, beforeForward := o.acks, len(o.forwarded)
+		beforeForward := len(o.forwarded)
 		if err := cn.HandleGossipMessage(msg); !errors.Is(err, tc.want) {
 			t.Fatalf("peer admission: %v, want %v", err, tc.want)
 		}
-		if _, exists := cn.Get(tc.key); exists || o.acks != beforeACK || len(o.forwarded) != beforeForward || len(cn.pendingWrites) != 0 {
+		if _, exists := cn.Get(tc.key); exists || len(o.forwarded) != beforeForward || len(cn.pendingWrites) != 0 {
 			t.Fatal("rejected write produced side effects")
 		}
 		msg.Key, msg.Data = "corrected", []byte("valid")
 		if err := cn.HandleGossipMessage(msg); err != nil {
 			t.Fatal(err)
 		}
-		if o.acks != beforeACK+1 || len(o.forwarded) != beforeForward+1 {
+		if _, exists := cn.Get("corrected"); !exists || len(o.forwarded) != beforeForward+1 {
 			t.Fatal("rejection poisoned retry dedup")
 		}
 	}

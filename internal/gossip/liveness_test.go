@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -252,8 +251,7 @@ func TestRetirementRequiresMatchedPong(t *testing.T) {
 	expectPeers(t, p, "after matched PONG", "new", "elsewhere")
 }
 
-// A message whose To names another node is rejected, whatever its type,
-// except an ACK, which the application handler may relay.
+// A message whose To names another node is rejected, whatever its type.
 func TestMessageAddressedElsewhereIsRejected(t *testing.T) {
 	p, mt := newTestProtocol()
 	p.addPeer(&Node{ID: "peer", Address: "peer", Port: 9090, HTTPPort: 8080, Enclave: "default"})
@@ -263,7 +261,7 @@ func TestMessageAddressedElsewhereIsRejected(t *testing.T) {
 		return nil
 	})
 
-	for _, messageType := range []MessageType{MessageTypePing, MessageTypePong, MessageTypeSync, MessageTypeSyncRequest, MessageTypePut} {
+	for _, messageType := range []MessageType{MessageTypePing, MessageTypePong, MessageTypeSync, MessageTypeSyncRequest, MessageTypePut, MessageTypeAck} {
 		msg := &Message{Type: messageType, From: "peer", To: "someone-else", MessageID: NewMessageID(),
 			NodeInfo: &Node{ID: "peer", Address: "peer", Port: 9090, HTTPPort: 8080, Enclave: "default"}}
 		if err := p.HandleMessage(msg); !errors.Is(err, ErrWrongRecipient) {
@@ -275,14 +273,6 @@ func TestMessageAddressedElsewhereIsRejected(t *testing.T) {
 	}
 	if len(delivered) != 0 {
 		t.Fatalf("misaddressed messages reached the application handler: %v", delivered)
-	}
-
-	ack := &Message{Type: MessageTypeAck, From: "peer", To: "someone-else", MessageID: NewMessageID()}
-	if err := p.HandleMessage(ack); err != nil {
-		t.Fatalf("ACK addressed elsewhere: %v", err)
-	}
-	if fmt.Sprint(delivered) != fmt.Sprint([]MessageType{MessageTypeAck}) {
-		t.Fatalf("ACK was not passed to the application handler: %v", delivered)
 	}
 
 	// A PING addressed to this node, or to no one, is answered.

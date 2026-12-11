@@ -393,9 +393,7 @@ func (p *Protocol) getPeers() []*Node {
 }
 
 func (p *Protocol) handleMessage(msg *Message) error {
-	// An ACK addressed elsewhere may be relayed to an attached transient
-	// child, so the application handler decides; it never counts one.
-	if msg.Type != MessageTypeAck && AddressedElsewhere(msg, p.localNode.ID) {
+	if AddressedElsewhere(msg, p.localNode.ID) {
 		return fmt.Errorf("%w: %s for %s received by %s", ErrWrongRecipient, msg.Type, msg.To, p.localNode.ID)
 	}
 	// Handle protocol-level messages first

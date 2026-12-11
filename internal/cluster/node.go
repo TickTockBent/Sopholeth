@@ -47,11 +47,6 @@ type ClusterNode struct {
 	// re-bootstrap doesn't make sense).
 	seedProvider func() []string
 
-	// ackRouter, when set, receives ACKs whose To= field doesn't match a
-	// known HTTP peer. Substrate nodes use this to forward ACKs back to
-	// transient children that originated a relayed PUT (#135).
-	ackRouter AckRouter
-
 	// childBroadcaster, when set, receives every new valid relayed PUT,
 	// whether or not the local store kept it (#163), so it can fan the
 	// replica out to attached transients (#135). Nil outside substrate mode.
@@ -68,14 +63,6 @@ type ClusterNode struct {
 	// peer. It is protocol.IsReplicationPeer outside tests; tests replace it
 	// to evict a peer mid-write without waiting out health checks (#164).
 	isReplicationPeer func(gossip.NodeID) bool
-}
-
-// AckRouter forwards an ACK to a non-peer originator. The substrate's
-// tree manager satisfies this interface — its routing table maps each
-// relayed messageId to the originating child connection. Returns true if
-// the ACK was routed (caller skips other dispatch paths).
-type AckRouter interface {
-	RouteAck(ack *gossip.Message) bool
 }
 
 // ChildBroadcaster fans a gossip message out to attached transient
@@ -201,15 +188,6 @@ func (cn *ClusterNode) Start(ctx context.Context, bootstrapAddresses []string) e
 // drops to 0 to attempt re-bootstrap. Nil disables recovery (#85, F5).
 func (cn *ClusterNode) SetSeedProvider(p func() []string) {
 	cn.seedProvider = p
-}
-
-// SetAckRouter installs the AckRouter used to deliver ACKs back to
-// non-peer originators (i.e., transient children attached via WebSocket).
-// Substrate nodes wire their tree.Manager here; transient nodes leave it
-// nil since their originator is themselves and ACKs come through the
-// pendingWrites path.
-func (cn *ClusterNode) SetAckRouter(r AckRouter) {
-	cn.ackRouter = r
 }
 
 // SetChildBroadcaster installs the ChildBroadcaster used to fan stored
@@ -452,10 +430,6 @@ func (cn *ClusterNode) HandleGossipMessage(msg *gossip.Message) error {
 	case gossip.MessageTypePing, gossip.MessageTypePong, gossip.MessageTypeSync, gossip.MessageTypeSyncRequest:
 		// Let the protocol handle its own messages
 		return cn.protocol.HandleMessage(msg)
-	case gossip.MessageTypeAck:
-		// handleAckMessage relays an ACK addressed to another node and never
-		// counts it.
-		return cn.handleGossipMessage(msg)
 	default:
 		// A message addressed to another ID is not for this node (#213).
 		if gossip.AddressedElsewhere(msg, cn.localNode.ID) {
@@ -552,12 +526,10 @@ func (cn *ClusterNode) queueAck(msg *gossip.Message) {
 		logging.Debug("[%s] Queued ACK for key %s to %s", cn.localNode.ID, msg.Key, msg.From)
 		return
 	}
-	// If the originator isn't in the HTTP peer list, it may be a transient
-	// child attached via WS. The substrate's AckRouter looks up the
-	// originating connection by messageId and writes the ACK to that pipe.
-	if cn.ackRouter != nil && cn.ackRouter.RouteAck(ack) {
-		logging.Debug("[%s] Routed ACK for key %s back through WS attachment", cn.localNode.ID, msg.Key)
-	}
+	// ACKs travel over HTTP gossip only. An originator that is not in the
+	// peer table gets none; there is no route back over a WebSocket
+	// attachment.
+	logging.Debug("[%s] No ACK for key %s: originator %s is not in the peer table", cn.localNode.ID, msg.Key, msg.From)
 }
 
 // ackOutcome is what handleAckMessage did with an ACK for a pending write.
@@ -589,12 +561,9 @@ func (outcome ackOutcome) String() string {
 
 func (cn *ClusterNode) handleAckMessage(msg *gossip.Message) error {
 	// An ACK addressed to another node is never counted here, even when its
-	// MessageID matches a pending write of ours (#213). A substrate may still
-	// relay it to the attached transient it names; otherwise it is rejected.
+	// MessageID matches a pending write of ours (#213). Both callers already
+	// reject one; the rule is restated where the counting happens.
 	if gossip.AddressedElsewhere(msg, cn.localNode.ID) {
-		if cn.ackRouter != nil && cn.ackRouter.RouteAck(msg) {
-			return nil
-		}
 		return fmt.Errorf("%w: ACK for %s received by %s", gossip.ErrWrongRecipient, msg.To, cn.localNode.ID)
 	}
 
@@ -608,15 +577,8 @@ func (cn *ClusterNode) handleAckMessage(msg *gossip.Message) error {
 	}
 	cn.writesMutex.Unlock()
 
-	// Not a pending write of ours: either a write that already completed or
-	// timed out (the ACK is ignored), or a PUT we relayed on behalf of a
-	// transient child. The substrate's AckRouter table maps messageId →
-	// originating WS pipe; if we relayed this message, forward the ACK
-	// upstream so the transient's quorum tally advances.
-	if cn.ackRouter != nil {
-		cn.ackRouter.RouteAck(msg)
-	}
-
+	// Not a pending write of ours: the write already completed or timed out,
+	// so the ACK is ignored.
 	return nil
 }
 
@@ -694,13 +656,6 @@ func (cn *ClusterNode) ClusterSecret() string {
 // Enclave returns this node's enclave name.
 func (cn *ClusterNode) Enclave() string {
 	return cn.localNode.Enclave
-}
-
-// WriteTimeout returns the configured quorum write timeout. Used by
-// WS-attached substrates to size the ACK-route eviction window so the
-// route is preserved at least as long as the originator waits for ACKs.
-func (cn *ClusterNode) WriteTimeout() time.Duration {
-	return cn.writeTimeout
 }
 
 // Topology returns the full peer list with enclave membership.

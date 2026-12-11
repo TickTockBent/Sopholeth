@@ -10,10 +10,12 @@ import (
 )
 
 // TestWSChildPutNotEchoedToOriginator pins #175 item 3: a substrate fans a
-// child's PUT out to the other children in its enclave, but never back to
-// the child that sent it.
+// PUT out to the children in its enclave, but never to the child named in
+// the PUT's from. A transient's own write reaches its substrate over HTTP
+// gossip, so the PUT is delivered here the way the gossip endpoint
+// delivers it.
 func TestWSChildPutNotEchoedToOriginator(t *testing.T) {
-	srv, _, _, cleanup := newSubstrateTestServer(t)
+	srv, cn, _, cleanup := newSubstrateTestServer(t)
 	defer cleanup()
 
 	originChild := attachRawChild(t, srv, "origin-child", "default")
@@ -22,13 +24,9 @@ func TestWSChildPutNotEchoedToOriginator(t *testing.T) {
 	defer otherChild.Close(gws.CloseNormalClosure, "")
 
 	originPuts := make(chan string, 4)
-	originAcks := make(chan string, 4)
 	originChild.OnMessage(func(m *gossip.Message) {
-		switch m.Type {
-		case gossip.MessageTypePut:
+		if m.Type == gossip.MessageTypePut {
 			originPuts <- m.MessageID
-		case gossip.MessageTypeAck:
-			originAcks <- m.MessageID
 		}
 	})
 	otherPuts := make(chan string, 4)
@@ -38,12 +36,12 @@ func TestWSChildPutNotEchoedToOriginator(t *testing.T) {
 		}
 	})
 
-	if err := originChild.SendGossip(&gossip.Message{
+	if err := cn.HandleGossipMessage(&gossip.Message{
 		Type: gossip.MessageTypePut, From: "origin-child",
 		Key: "echo-key", Data: []byte("v"), TTL: 300,
 		Timestamp: time.Now(), MessageID: "echo-put",
 	}); err != nil {
-		t.Fatalf("send put: %v", err)
+		t.Fatalf("HandleGossipMessage: %v", err)
 	}
 
 	// The other child receiving it shows the fan-out ran.
@@ -54,15 +52,6 @@ func TestWSChildPutNotEchoedToOriginator(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("other same-enclave child never received the PUT")
-	}
-	// The originator still gets the substrate's ACK for its write.
-	select {
-	case messageID := <-originAcks:
-		if messageID != "echo-put" {
-			t.Fatalf("originator got ACK %q, want echo-put", messageID)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("originator never received the substrate's ACK")
 	}
 	select {
 	case messageID := <-originPuts:

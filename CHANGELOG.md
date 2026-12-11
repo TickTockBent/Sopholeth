@@ -31,6 +31,20 @@
 
 ### Replication
 
+- Remove the unused WebSocket relay path and reverse ACK routing (#153). A
+  substrate recorded a route for each `PUT` a child sent up its attachment
+  and wrote the matching ACKs back down it, but no node ever sent a write up
+  an attachment, so the path never ran and a transient never got a
+  substrate-confirmed 201 through it. The route table, the hook the cluster
+  node called to use it and the ACK fallback are gone. A substrate now
+  accepts only topology frames (`PING`, `PONG`, `SYNC`, `SYNC_REQUEST`) from
+  a child and drops `PUT` and `ACK` frames from every child, which extends
+  the cross-enclave rule from #173 to children in its own enclave. An ACK
+  whose `to` names another node is rejected like any other misaddressed
+  message. Writes still fan out down to children, and ACKs travel over HTTP
+  gossip only, as they did in practice. No wire format change: the `ack`
+  attachment type stays defined, and no released node sends the frames that
+  are now dropped. The relay stays tracked in #153.
 - Spread out reattachment and skip candidates that accept no children
   (#175). When a substrate left, every child dialed the same alternatives at
   once, and the alternatives were the first five peers as they came, so peers
@@ -68,9 +82,8 @@
   substrate's enclave and acknowledged, and the child's `ACK` frames could be
   relayed to another child's write. The substrate now drops `PUT` and `ACK`
   frames from a child whose hello names another enclave; topology frames
-  (`PING`, `PONG`, `SYNC`, `SYNC_REQUEST`) are still accepted. Same-enclave
-  children are unchanged. WebSocket attachment stays disabled on the public
-  network.
+  (`PING`, `PONG`, `SYNC`, `SYNC_REQUEST`) are still accepted. WebSocket
+  attachment stays disabled on the public network.
 - Match health checks to the node that answers (#213). A node rejects a
   message whose `to` names another ID, and a `PONG` now carries `in_reply_to`
   with the `PING` it answers. A peer passes a health check only with a
@@ -144,8 +157,8 @@
   SYNC_REQUEST) used the clock plus a counter that restarted at zero on every
   restart. All of them now use `gossip.NewMessageID`: 128 bits from
   `crypto/rand` as 32 lowercase hex characters. Only the originator creates
-  an ID; forwards, ACKs, the WebSocket envelope and reverse ACK routing carry
-  it unchanged. No wire change: `message_id` keeps its name and type, and
+  an ID; forwards, ACKs and the WebSocket envelope carry it unchanged. No
+  wire change: `message_id` keeps its name and type, and
   nodes only compare IDs for equality, so old and new nodes interoperate.
 - Fix a data race between concurrent gossip sends (#285). Every gossip send
   and bootstrap request re-checked its HTTP client's TLS settings, reading the
@@ -433,8 +446,8 @@ The implementation work recorded before this documentation pass includes:
 
 - Go-native MCP over stdio with an embedded node, replacing the TypeScript
   implementation.
-- Restored substrate/transient WebSocket attachments in Go, with relayed
-  acknowledgements, enclave filtering, and reconnection.
+- Restored substrate/transient WebSocket attachments in Go, with write
+  fan-out to children, enclave filtering, and reconnection.
 - HTTP key listing with pagination, enclave gossip, resource limits, and
   signed public discovery.
 
