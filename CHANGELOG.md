@@ -29,6 +29,18 @@
   and omega design; update current guides for the running public testnet.
   Historical records remain in Git history.
 
+### Node lifecycle
+
+- Finish shutdown before the process exits (#151). On SIGINT or SIGTERM a
+  standalone node returned from `main` as soon as `http.Server.Serve` did,
+  which happens the moment `Shutdown` closes the listener. In-flight requests
+  were cut off mid-drain, and the security middleware, tree manager and
+  cluster were never stopped. `main` now waits for the whole shutdown
+  sequence before logging "Shutdown complete." and exiting. A second signal
+  exits at once. MCP mode already waited.
+- `ClusterNode.Stop` now closes the local store as well as stopping gossip,
+  which ends the store's cleanup worker and its stream subscriptions.
+
 ### Replication
 
 - Fan a substrate's own client writes out to its attached WebSocket children.

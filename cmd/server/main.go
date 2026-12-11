@@ -403,17 +403,29 @@ func main() {
 		return
 	}
 
-	// Graceful shutdown: drain in-flight requests before exiting
-	sigChan := make(chan os.Signal, 1)
+	// Graceful shutdown: drain in-flight requests before exiting. Serve
+	// returns as soon as Shutdown closes the listener, before the drain and
+	// the cluster cleanup have run, so main waits for shutdownDone; returning
+	// from main earlier would cut in-flight requests off mid-drain (#151).
+	// A second signal skips the wait and exits at once.
+	sigChan := make(chan os.Signal, 2)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	shutdownDone := make(chan struct{})
 	go func() {
 		<-sigChan
+		go func() {
+			<-sigChan
+			logging.Warn("Second signal received; exiting without finishing shutdown.")
+			os.Exit(1)
+		}()
 		shutdown()
+		close(shutdownDone)
 	}()
 
 	if err := httpServer.Serve(listener); err != http.ErrServerClosed {
 		log.Fatalf("HTTP server error: %v", err)
 	}
+	<-shutdownDone
 	logging.Info("Shutdown complete.")
 }
 
