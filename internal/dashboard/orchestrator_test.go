@@ -6,11 +6,14 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -296,4 +299,74 @@ func srvHostPort(t *testing.T, srv *httptest.Server) (string, int) {
 	host, portStr, _ := strings.Cut(u.Host, ":")
 	port, _ := strconv.Atoi(portStr)
 	return host, port
+}
+
+// TestFailureCyclesAndHTTPReadsDoNotRace exercises CLO-141 (#157): empty poll
+// cycles that mark a populated snapshot stale must publish a new copy instead
+// of mutating the shared *Snapshot while handleSnapshot encodes it.
+func TestFailureCyclesAndHTTPReadsDoNotRace(t *testing.T) {
+	dir := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	o := NewOrchestrator(Config{
+		StateDir:     dir,
+		PollInterval: 1 * time.Second,
+		PollWorkers:  1,
+		PollTimeout:  200 * time.Millisecond,
+		Logger:       logger,
+	})
+	// No seeds => Walk returns an empty result map, taking the stale-preserve
+	// path in cycle().
+	o.applyRoots(map[string]bool{}, RootSourceSeeds, nil, time.Time{})
+	srv := NewServer(o, "", "", nil, logger)
+
+	const iterations = 100
+	for range iterations {
+		// Publish a fresh non-stale snapshot with nodes before each failure cycle.
+		initial := &Snapshot{
+			GeneratedAt: time.Now(),
+			Stale:       false,
+			Stats:       Stats{Nodes: 2},
+			Nodes:       []Node{{ID: "node-b"}, {ID: "node-a"}},
+			Edges:       []Edge{{From: "node-b", To: "node-a"}, {From: "node-a", To: "node-b"}},
+		}
+		o.snapshot.Store(initial)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			o.cycle(context.Background())
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			// Also verify SaveSnapshot never sorts/mutates a published snapshot.
+			_ = SaveSnapshot(dir, initial)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 10 {
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodGet, "/api/snapshot", nil)
+				srv.handleSnapshot(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Errorf("handleSnapshot status = %d", rec.Code)
+					return
+				}
+			}
+		}()
+		close(start)
+		wg.Wait()
+
+		got := o.Snapshot()
+		if got == nil || !got.Stale {
+			t.Fatalf("expected published snapshot to be stale, got %+v", got)
+		}
+		if initial.Stale {
+			t.Fatal("initial published snapshot was mutated in place")
+		}
+	}
 }
