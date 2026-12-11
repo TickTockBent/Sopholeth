@@ -60,6 +60,7 @@ func protocolMessageIDs(t *testing.T, p *Protocol, transport *mockTransport) []s
 	}
 	p.pingPeers(context.Background())
 	p.respondWithPeerList("peer-a")
+	waitForSendsIdle(t, p)
 
 	sent := transport.getSentMessages()
 	if len(sent) == 0 {

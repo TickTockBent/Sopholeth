@@ -171,6 +171,9 @@ func TestBootstrapPeerDiscovery(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// node2 queues its SYNC announcements (CLO-718), so they arrive after
+	// the request returns.
+	waitForPeers(t, node1, 2, 3*time.Second)
 	if peers := node1.node.Topology(); len(peers) != 2 {
 		t.Fatalf("node1 did not learn node3 through HTTP SYNC: %v", peers)
 	}

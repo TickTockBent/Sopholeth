@@ -12,9 +12,10 @@ import (
 	"sopholeth/internal/logging"
 )
 
-// Outbound gossip delivery bounds (#212, #167). Every PUT broadcast, epidemic
-// forward and ACK goes through a sendDispatcher instead of being sent inline,
-// so a client write or an inbound gossip request never waits on a peer.
+// Outbound gossip delivery bounds (#212, #167, CLO-718). Every PUT broadcast,
+// epidemic forward, ACK, PONG and SYNC peer-list reply goes through a
+// sendDispatcher instead of being sent inline, so a client write or an
+// inbound gossip request never waits on a peer.
 const (
 	// DefaultSendQueueDepth is the number of messages that may wait for one
 	// peer. A full queue drops the new message and counts the drop.

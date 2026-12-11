@@ -89,6 +89,18 @@ func nodeAt(t *testing.T, id NodeID, hostPort string) *Node {
 	return &Node{ID: id, Address: host, Port: port, HTTPPort: port, Enclave: "default"}
 }
 
+// pingRound runs one health-check round on pinger, then waits until every
+// given node has finished its queued sends. PONGs are queued on the
+// answering node's dispatcher (CLO-718), so a round is only settled once
+// they have been delivered.
+func pingRound(t *testing.T, pinger *livenessNode, others ...*livenessNode) {
+	t.Helper()
+	pinger.protocol.pingPeers(context.Background())
+	for _, node := range append([]*livenessNode{pinger}, others...) {
+		waitForSendsIdle(t, node.protocol)
+	}
+}
+
 // meet adds each node to the other's peer table, as bootstrap does.
 func meet(t *testing.T, first, second *livenessNode) {
 	t.Helper()
@@ -126,7 +138,7 @@ func TestRestartUnderNewIDRetiresGhost(t *testing.T) {
 	nodeA := startLivenessNode(t, "A", "", "")
 	firstC := startLivenessNode(t, "C-1", "", "")
 	meet(t, nodeA, firstC)
-	nodeA.protocol.pingPeers(context.Background())
+	pingRound(t, nodeA, firstC)
 	if failures := nodeA.protocol.PeerFailureCount("C-1"); failures != 0 {
 		t.Fatalf("live C-1 has %d failures", failures)
 	}
@@ -136,7 +148,7 @@ func TestRestartUnderNewIDRetiresGhost(t *testing.T) {
 	meet(t, nodeA, secondC)
 	expectPeers(t, nodeA.protocol, "after C rejoined", "C-1", "C-2")
 
-	nodeA.protocol.pingPeers(context.Background())
+	pingRound(t, nodeA, secondC)
 	expectPeers(t, nodeA.protocol, "one round after C rejoined", "C-2")
 	if failures := nodeA.protocol.PeerFailureCount("C-2"); failures != 0 {
 		t.Fatalf("C-2 has %d failures", failures)
@@ -144,7 +156,7 @@ func TestRestartUnderNewIDRetiresGhost(t *testing.T) {
 
 	// Further rounds keep C-2 healthy.
 	for round := 0; round < MaxPingFailures+1; round++ {
-		nodeA.protocol.pingPeers(context.Background())
+		pingRound(t, nodeA, secondC)
 	}
 	expectPeers(t, nodeA.protocol, "after more rounds", "C-2")
 }
@@ -161,12 +173,12 @@ func TestGhostIsEvictedWhenNewIDIsUnknown(t *testing.T) {
 	startLivenessNode(t, "C-2", firstC.address, "")
 
 	for round := 1; round < MaxPingFailures; round++ {
-		nodeA.protocol.pingPeers(context.Background())
+		pingRound(t, nodeA)
 		if failures := nodeA.protocol.PeerFailureCount("C-1"); failures != round {
 			t.Fatalf("round %d: C-1 has %d failures, want %d", round, failures, round)
 		}
 	}
-	nodeA.protocol.pingPeers(context.Background())
+	pingRound(t, nodeA)
 	expectPeers(t, nodeA.protocol, "after MaxPingFailures rounds")
 }
 
@@ -183,7 +195,7 @@ func TestWrongAdvertisedAddressPointingAtPinger(t *testing.T) {
 	}
 
 	for round := 0; round < MaxPingFailures; round++ {
-		nodeA.protocol.pingPeers(context.Background())
+		pingRound(t, nodeA, nodeM)
 	}
 	expectPeers(t, nodeA.protocol, "after MaxPingFailures rounds")
 }
@@ -198,7 +210,7 @@ func TestWrongAdvertisedAddressPointingAtAnotherPeer(t *testing.T) {
 		t.Fatal("setup: could not add M")
 	}
 
-	nodeA.protocol.pingPeers(context.Background())
+	pingRound(t, nodeA, nodeB)
 	expectPeers(t, nodeA.protocol, "one round", "B")
 }
 
@@ -217,7 +229,7 @@ func TestTwoIDsClaimingOneAddressNeitherAnswering(t *testing.T) {
 	}
 
 	for round := 0; round < MaxPingFailures; round++ {
-		nodeA.protocol.pingPeers(context.Background())
+		pingRound(t, nodeA, nodeB, occupant)
 	}
 	expectPeers(t, nodeA.protocol, "after MaxPingFailures rounds", "B")
 }
@@ -268,6 +280,7 @@ func TestMessageAddressedElsewhereIsRejected(t *testing.T) {
 			t.Errorf("%s addressed elsewhere: error %v, want ErrWrongRecipient", messageType, err)
 		}
 	}
+	waitForSendsIdle(t, p)
 	if sent := mt.getSentMessages(); len(sent) != 0 {
 		t.Fatalf("a misaddressed message caused a send: %+v", sent[0].Msg)
 	}
@@ -280,6 +293,10 @@ func TestMessageAddressedElsewhereIsRejected(t *testing.T) {
 		if err := p.HandleMessage(&Message{Type: MessageTypePing, From: "peer", To: to, MessageID: "probe"}); err != nil {
 			t.Fatalf("PING To=%q: %v", to, err)
 		}
+	}
+	waitForSendsIdle(t, p)
+	if sent := mt.getSentMessages(); len(sent) != 2 {
+		t.Fatalf("answered %d PINGs, want 2", len(sent))
 	}
 	for _, sent := range mt.getSentMessages() {
 		if sent.Msg.Type != MessageTypePong || sent.Msg.InReplyTo != "probe" || sent.Msg.To != "peer" {

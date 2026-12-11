@@ -428,6 +428,9 @@ func (p *Protocol) handleMessage(msg *Message) error {
 // answering proves to the pinger that this ID is the one at the address it
 // pinged. A sender missing from the peer table gets no PONG: there is no
 // route to send one on.
+//
+// The PONG is queued on the send dispatcher, not sent inline, so answering a
+// PING never holds the inbound gossip handler on the network (CLO-718).
 func (p *Protocol) handlePing(msg *Message) error {
 	pong := &Message{
 		Type:      MessageTypePong,
@@ -439,13 +442,7 @@ func (p *Protocol) handlePing(msg *Message) error {
 		NodeInfo:  p.localNode, // Include our identity and enclave membership
 	}
 
-	p.peersMutex.RLock()
-	peer := p.peers[msg.From]
-	p.peersMutex.RUnlock()
-
-	if peer != nil {
-		return p.transport.Send(context.Background(), peer, pong)
-	}
+	p.QueueToPeer(msg.From, pong)
 	return nil
 }
 
@@ -526,10 +523,13 @@ func (p *Protocol) handleSync(msg *Message) error {
 // ourselves) to the given node. This propagates peer knowledge transitively:
 // if A knows B and C, but D only knows A, D will learn about B and C when
 // A responds to D's SYNC_REQUEST. These SYNC announcements never solicit replies.
+//
+// The announcements are queued on the send dispatcher, so a SYNC_REQUEST
+// returns without waiting on the requester (CLO-718). They share the
+// requester's bounded queue, and any beyond its depth are dropped and counted.
 func (p *Protocol) respondWithPeerList(targetID NodeID) {
 	p.peersMutex.RLock()
-	target, exists := p.peers[targetID]
-	if !exists {
+	if _, exists := p.peers[targetID]; !exists {
 		p.peersMutex.RUnlock()
 		return
 	}
@@ -556,10 +556,8 @@ func (p *Protocol) respondWithPeerList(targetID NodeID) {
 			NodeInfo:  node,
 		}
 
-		ctx := context.Background()
-		if err := p.transport.Send(ctx, target, syncMsg); err != nil {
-			logging.Debug("[%s] Failed to send peer info for %s to %s: %v",
-				p.localNode.ID, node.ID, targetID, err)
+		if !p.QueueToPeer(targetID, syncMsg) {
+			return // the requester left the peer table
 		}
 	}
 }
@@ -579,74 +577,59 @@ func (p *Protocol) startHealthCheck(ctx context.Context) {
 	}
 }
 
+// maxConcurrentPings caps the PINGs in flight during one health-check round.
+// Sending them one at a time let six or more unanswering peers, each holding
+// the 5s send timeout, stretch a round past the 30s tick (CLO-718).
+const maxConcurrentPings = 16
+
 // pingPeers runs one health-check round. Each peer's PING gets a fresh
 // MessageID that its PONG must echo. A round counts at most one failure per
 // peer: the previous PING went unanswered, or this one could not be sent.
 // The previous PING is only judged now, a full interval after it was sent,
 // so a PONG that arrives asynchronously is not counted as missing.
+//
+// Up to maxConcurrentPings PINGs are sent at once, so dead peers delay a
+// round by about one send timeout per maxConcurrentPings of them. The round
+// ends early if ctx is cancelled or the protocol is stopped.
 func (p *Protocol) pingPeers(ctx context.Context) {
-	peers := p.getPeers()
-	var evictions []NodeID
-
-	for _, peer := range peers {
-		ping := &Message{
-			Type:      MessageTypePing,
-			From:      p.localNode.ID,
-			To:        peer.ID,
-			Timestamp: time.Now(),
-			MessageID: NewMessageID(),
+	roundCtx, cancelRound := context.WithCancel(ctx)
+	defer cancelRound()
+	stopWatcherDone := make(chan struct{})
+	defer close(stopWatcherDone)
+	go func() {
+		select {
+		case <-p.stopChan:
+			cancelRound()
+		case <-stopWatcherDone:
 		}
+	}()
 
-		// Record the probe before sending: the PONG can arrive before Send
-		// returns. A missed probe is counted first, so a PONG that arrives
-		// during Send still clears it.
-		p.peersMutex.Lock()
-		if p.peers[peer.ID] == nil {
-			p.peersMutex.Unlock()
-			continue // removed since the snapshot, e.g. retired by a PONG
+	var (
+		pingSlots      = make(chan struct{}, maxConcurrentPings)
+		pingWorkers    sync.WaitGroup
+		evictionsMutex sync.Mutex
+		evictions      []NodeID
+	)
+	for _, peer := range p.getPeers() {
+		select {
+		case pingSlots <- struct{}{}:
+		case <-roundCtx.Done():
 		}
-		_, previousUnanswered := p.pendingProbes[peer.ID]
-		if previousUnanswered {
-			p.peerFailures[peer.ID]++
+		if roundCtx.Err() != nil {
+			break
 		}
-		p.pendingProbes[peer.ID] = ping.MessageID
-		p.peersMutex.Unlock()
-
-		sendErr := p.transport.Send(ctx, peer, ping)
-
-		p.peersMutex.Lock()
-		if p.peers[peer.ID] == nil {
-			p.peersMutex.Unlock()
-			continue // retired or evicted while the PING was in flight
-		}
-		if sendErr != nil {
-			if p.pendingProbes[peer.ID] == ping.MessageID {
-				delete(p.pendingProbes, peer.ID)
+		pingWorkers.Add(1)
+		go func(peer *Node) {
+			defer pingWorkers.Done()
+			defer func() { <-pingSlots }()
+			if p.pingPeer(roundCtx, peer) {
+				evictionsMutex.Lock()
+				evictions = append(evictions, peer.ID)
+				evictionsMutex.Unlock()
 			}
-			if !previousUnanswered {
-				p.peerFailures[peer.ID]++
-			}
-		}
-		failures := p.peerFailures[peer.ID]
-		p.peersMutex.Unlock()
-
-		if !previousUnanswered && sendErr == nil {
-			continue
-		}
-		if p.metrics != nil {
-			p.metrics.pingFailures.Inc()
-		}
-		if sendErr != nil {
-			logging.Warn("[%s] Ping failed for peer %s (%d/%d): %v",
-				p.localNode.ID, peer.ID, failures, MaxPingFailures, sendErr)
-		} else {
-			logging.Warn("[%s] Ping to peer %s got no matching PONG (%d/%d)",
-				p.localNode.ID, peer.ID, failures, MaxPingFailures)
-		}
-		if failures >= MaxPingFailures {
-			evictions = append(evictions, peer.ID)
-		}
+		}(peer)
 	}
+	pingWorkers.Wait()
 
 	for _, id := range evictions {
 		p.removePeer(id)
@@ -656,6 +639,76 @@ func (p *Protocol) pingPeers(ctx context.Context) {
 		logging.Info("[%s] Evicted peer %s after %d consecutive ping failures",
 			p.localNode.ID, id, MaxPingFailures)
 	}
+}
+
+// pingPeer sends one health-check PING to peer and reports whether the peer
+// has now reached MaxPingFailures and should be evicted.
+func (p *Protocol) pingPeer(ctx context.Context, peer *Node) bool {
+	ping := &Message{
+		Type:      MessageTypePing,
+		From:      p.localNode.ID,
+		To:        peer.ID,
+		Timestamp: time.Now(),
+		MessageID: NewMessageID(),
+	}
+
+	// Record the probe before sending: the PONG can arrive before Send
+	// returns. A missed probe is counted first, so a PONG that arrives
+	// during Send still clears it.
+	p.peersMutex.Lock()
+	if p.peers[peer.ID] == nil {
+		p.peersMutex.Unlock()
+		return false // removed since the snapshot, e.g. retired by a PONG
+	}
+	_, previousUnanswered := p.pendingProbes[peer.ID]
+	if previousUnanswered {
+		p.peerFailures[peer.ID]++
+	}
+	p.pendingProbes[peer.ID] = ping.MessageID
+	p.peersMutex.Unlock()
+
+	sendErr := p.transport.Send(ctx, peer, ping)
+	if sendErr != nil && ctx.Err() != nil {
+		// The round was cancelled (shutdown), not the peer failing. Withdraw
+		// the probe without counting a failure.
+		p.peersMutex.Lock()
+		if p.pendingProbes[peer.ID] == ping.MessageID {
+			delete(p.pendingProbes, peer.ID)
+		}
+		p.peersMutex.Unlock()
+		return false
+	}
+
+	p.peersMutex.Lock()
+	if p.peers[peer.ID] == nil {
+		p.peersMutex.Unlock()
+		return false // retired or evicted while the PING was in flight
+	}
+	if sendErr != nil {
+		if p.pendingProbes[peer.ID] == ping.MessageID {
+			delete(p.pendingProbes, peer.ID)
+		}
+		if !previousUnanswered {
+			p.peerFailures[peer.ID]++
+		}
+	}
+	failures := p.peerFailures[peer.ID]
+	p.peersMutex.Unlock()
+
+	if !previousUnanswered && sendErr == nil {
+		return false
+	}
+	if p.metrics != nil {
+		p.metrics.pingFailures.Inc()
+	}
+	if sendErr != nil {
+		logging.Warn("[%s] Ping failed for peer %s (%d/%d): %v",
+			p.localNode.ID, peer.ID, failures, MaxPingFailures, sendErr)
+	} else {
+		logging.Warn("[%s] Ping to peer %s got no matching PONG (%d/%d)",
+			p.localNode.ID, peer.ID, failures, MaxPingFailures)
+	}
+	return failures >= MaxPingFailures
 }
 
 func (p *Protocol) Send(ctx context.Context, node *Node, msg *Message) error {
