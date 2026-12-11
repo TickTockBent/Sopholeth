@@ -231,8 +231,8 @@ authorize ordinary peers or writes. See
 
 WebSocket attachments use the same message format as HTTP gossip. They let a
 transient that accepts no inbound connections still receive its enclave's
-writes: a substrate sends each `PUT` it receives through gossip down to the
-children in its own enclave, except the child named in the `PUT`'s `from`.
+writes: a substrate sends each `PUT` it accepts down to the children in its own
+enclave, except the child named in the `PUT`'s `from`.
 Replication does not travel up the attachment. A transient's own writes and
 every ACK go over HTTP gossip, so a transient that its peers cannot reach
 over HTTP receives no ACKs, and a write of its own that needs more than the
