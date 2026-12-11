@@ -50,7 +50,7 @@ to a write by that ID, then counts it once per sender (see
 6. Reads and listings exclude a value at local expiration. A periodic sweep
    removes the expired entry from the store.
 
-Gossip sends (writes, forwards and ACKs) go through a bounded dispatcher in
+Gossip sends (writes, forwards, ACKs, PONGs and SYNC replies) go through a bounded dispatcher in
 [internal/gossip/dispatcher.go](../internal/gossip/dispatcher.go). Each peer
 has a FIFO queue drained by a few workers (4 by default), which is also its
 limit on sends in flight, and a global cap bounds sends in flight across
@@ -195,7 +195,8 @@ ownership of client data. Roots do not approve client writes.
 
 An under-peered node sends `SYNC_REQUEST` to ask known peers for topology.
 Each response is a one-way `SYNC` announcement, including the responder's own
-entry. Bootstrap notifications and WebSocket welcome entries also use `SYNC`;
+entry. The announcements are queued on the requester's send queue, so
+answering a `SYNC_REQUEST` never holds the inbound handler on the network. Bootstrap notifications and WebSocket welcome entries also use `SYNC`;
 announcements never request another peer list. This prevents an endless exchange
 when two nodes remain below their desired peer count. Upgrade participating
 nodes together: older builds do not understand `SYNC_REQUEST`, and their legacy
@@ -203,8 +204,9 @@ nodes together: older builds do not understand `SYNC_REQUEST`, and their legacy
 
 ### Peer health
 
-Every 30 seconds a node sends each peer a `PING` addressed to that peer's ID.
-The peer answers with a `PONG` whose `in_reply_to` names the `PING`. A health
+Every 30 seconds a node sends each peer a `PING` addressed to that peer's ID,
+up to 16 at a time, so unanswering peers cannot stretch a round past the
+next tick. The peer queues a `PONG` whose `in_reply_to` names the `PING`. A health
 check passes only when that matching `PONG` arrives before the next round. A
 `PING` that cannot be sent, or that goes unanswered, is one failure, and three
 consecutive failures evict the peer. A node rejects any message whose `to`

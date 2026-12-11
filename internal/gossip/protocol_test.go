@@ -310,6 +310,11 @@ func TestTopologySyncConvergesWithoutReplyLoop(t *testing.T) {
 		t.Helper()
 		count := 0
 		for {
+			// Replies are queued on the dispatchers (CLO-718); let them
+			// reach the mock transports before looking for new messages.
+			for _, p := range protocols {
+				waitForSendsIdle(t, p)
+			}
 			progress := false
 			for id, mt := range transports {
 				for _, sent := range mt.getSentMessages()[delivered[id]:] {
@@ -393,6 +398,7 @@ func TestSyncDoesNotAmplifyPropagatedInfo(t *testing.T) {
 	}
 
 	// B should NOT have sent any SYNC responses (no amplification)
+	waitForSendsIdle(t, protocolB)
 	sent := mtB.getSentMessages()
 	for _, sm := range sent {
 		if sm.Msg.Type == MessageTypeSync {

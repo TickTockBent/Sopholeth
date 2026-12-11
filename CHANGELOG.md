@@ -43,6 +43,15 @@
 
 ### Replication
 
+- Stop answering peers inline on the gossip handler (CLO-718). A `PING`'s
+  `PONG` and the `SYNC` announcements that answer a `SYNC_REQUEST` are now
+  queued on the bounded send dispatcher, like PUTs and ACKs. Before, a
+  `SYNC_REQUEST` made the handler POST one announcement per known peer to the
+  requester in turn, each waiting up to the 5s send timeout, and
+  `/v1/gossip/message` is exempt from the rate limiter. Health-check rounds
+  now ping up to 16 peers at once, so six or more unanswering peers no longer
+  push a round past the 30s tick, and `Protocol.Stop` ends a round in
+  progress without counting the cancelled pings as failures.
 - Fan a substrate's own client writes out to its attached WebSocket children.
   Previously, `ClusterNode.Put` offered direct client writes (HTTP `PUT` and
   MCP `store`) to HTTP enclave peers only, while only gossip-relayed writes
