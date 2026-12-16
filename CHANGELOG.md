@@ -29,6 +29,34 @@
   and omega design; update current guides for the running public testnet.
   Historical records remain in Git history.
 
+### HTTP ingress
+
+- Rebuild the HTTP rate limiter (#221, #159).
+  - Forwarding headers are believed only from a trusted proxy.
+    `NODE_TRUST_PROXY` now takes `false`, `true` (loopback and
+    private-network peers) or a list of addresses and CIDR prefixes.
+    `X-Forwarded-For` is read right to left past trusted hops, so entries
+    a client adds are ignored. `X-Real-IP` is used only if it parses. A
+    direct connection from any other address is attributed to that address.
+    Before, `true` trusted the leftmost `X-Forwarded-For` entry from anyone,
+    so a client could pick a fresh rate-limit bucket on every request.
+  - IPv6 clients share one limit per `/64`. IPv4-mapped addresses count as
+    IPv4.
+  - The per-client table holds at most 65,536 entries and evicts the least
+    recently used. Before, rotating addresses grew it without bound for up to
+    15 minutes.
+  - New node-wide ceiling `NODE_GLOBAL_RATE_LIMIT` (default 2000/s, burst
+    twice that). It is counted in `http_global_rate_limited_requests_total`.
+    A client over its own limit does not use it up.
+  - No lock is shared by every request any more: the table is split into 64
+    independently locked shards, and the ceiling is a single atomic value.
+  - The limit is now exact. The old refill dropped fractional tokens, so a
+    client sending steadily got about half the configured rate.
+  - `429` responses carry `Retry-After: 1`.
+  - `NODE_RATE_LIMIT` and `NODE_GLOBAL_RATE_LIMIT` must be positive. Before,
+    `0` refused every client request. An invalid `NODE_TRUST_PROXY` entry
+    stops the node at startup.
+
 ### Node lifecycle
 
 - Finish shutdown before the process exits (#151). On SIGINT or SIGTERM a

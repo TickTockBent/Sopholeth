@@ -46,7 +46,10 @@ func newTestServerWithLimits(t *testing.T, secret string, limits cluster.WriteLi
 		t.Fatalf("failed to start cluster node: %v", err)
 	}
 
-	securityMW := node.NewSecurityMiddleware(1000, 2000, 10*1024*1024, false)
+	securityMW := node.NewSecurityMiddleware(node.SecurityConfig{
+		RateLimit:      node.RateLimiterConfig{PerClientRate: 1000, PerClientBurst: 2000, GlobalRate: 100000, GlobalBurst: 200000},
+		MaxRequestSize: 10 * 1024 * 1024,
+	})
 
 	server := &HTTPServer{
 		clusterNode: cn,

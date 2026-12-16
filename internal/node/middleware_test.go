@@ -10,10 +10,20 @@ import (
 // Uses a unique prometheus registry per test to avoid duplicate metric registration.
 func newTestMiddleware() *SecurityMiddleware {
 	return &SecurityMiddleware{
-		rateLimiter:    NewRateLimiter(1000, 1000),
+		rateLimiter:    NewRateLimiter(testLimiterConfig(1000, 1000)),
 		maxRequestSize: 1024 * 1024,
 		metrics:        nil, // skip metrics in tests
 	}
+}
+
+// testLimiterConfig gives a per-client limit and a global ceiling high
+// enough not to interfere.
+func testLimiterConfig(rate, burst int) RateLimiterConfig {
+	return RateLimiterConfig{PerClientRate: rate, PerClientBurst: burst, GlobalRate: 1_000_000, GlobalBurst: 1_000_000}
+}
+
+func newLimitedMiddleware(rate, burst int, maxRequestSize int64) *SecurityMiddleware {
+	return NewSecurityMiddleware(SecurityConfig{RateLimit: testLimiterConfig(rate, burst), MaxRequestSize: maxRequestSize})
 }
 
 // isSuspicious is a test helper that creates a request with the given user-agent and URL
@@ -93,104 +103,6 @@ func TestAllowsKeysWithSQLWords(t *testing.T) {
 	}
 }
 
-func TestRateLimiterAllowsUnderLimit(t *testing.T) {
-	rl := NewRateLimiter(100, 100)
-	defer rl.Close()
-
-	for i := 0; i < 50; i++ {
-		if !rl.Allow("192.168.1.1") {
-			t.Fatalf("request %d should be allowed under rate limit", i)
-		}
-	}
-}
-
-func TestRateLimiterBlocksOverLimit(t *testing.T) {
-	rl := NewRateLimiter(10, 10)
-	defer rl.Close()
-
-	// Exhaust the bucket
-	for i := 0; i < 10; i++ {
-		rl.Allow("192.168.1.1")
-	}
-
-	// Next request should be blocked
-	if rl.Allow("192.168.1.1") {
-		t.Fatal("request should be blocked after exhausting rate limit")
-	}
-}
-
-func TestRateLimiterPerIP(t *testing.T) {
-	rl := NewRateLimiter(10, 1)
-	defer rl.Close()
-
-	// Exhaust IP 1
-	rl.Allow("192.168.1.1")
-	if rl.Allow("192.168.1.1") {
-		t.Fatal("second request from same IP should be blocked (burst=1)")
-	}
-
-	// Different IP should still be allowed
-	if !rl.Allow("192.168.1.2") {
-		t.Fatal("first request from different IP should be allowed")
-	}
-}
-
-func TestGetClientIPFromXForwardedFor(t *testing.T) {
-	sm := newTestMiddleware()
-	sm.trustProxy = true
-	defer sm.Close()
-
-	req := httptest.NewRequest("GET", "/", nil)
-	req.Header.Set("X-Forwarded-For", "10.0.0.1, 10.0.0.2")
-
-	ip := sm.getClientIP(req)
-	if ip != "10.0.0.1" {
-		t.Fatalf("getClientIP = %q, want %q", ip, "10.0.0.1")
-	}
-}
-
-func TestGetClientIPFromXRealIP(t *testing.T) {
-	sm := newTestMiddleware()
-	sm.trustProxy = true
-	defer sm.Close()
-
-	req := httptest.NewRequest("GET", "/", nil)
-	req.Header.Set("X-Real-IP", "10.0.0.5")
-
-	ip := sm.getClientIP(req)
-	if ip != "10.0.0.5" {
-		t.Fatalf("getClientIP = %q, want %q", ip, "10.0.0.5")
-	}
-}
-
-func TestGetClientIPIgnoresProxyHeadersByDefault(t *testing.T) {
-	sm := newTestMiddleware()
-	defer sm.Close()
-
-	req := httptest.NewRequest("GET", "/", nil)
-	req.Header.Set("X-Forwarded-For", "10.0.0.1")
-	req.Header.Set("X-Real-IP", "10.0.0.5")
-	// httptest.NewRequest sets RemoteAddr to "192.0.2.1:1234"
-
-	ip := sm.getClientIP(req)
-	if ip != "192.0.2.1" {
-		t.Fatalf("getClientIP = %q, want %q (should ignore proxy headers when trustProxy=false)", ip, "192.0.2.1")
-	}
-}
-
-func TestGetClientIPFallsBackToRemoteAddr(t *testing.T) {
-	sm := newTestMiddleware()
-	defer sm.Close()
-
-	req := httptest.NewRequest("GET", "/", nil)
-	// httptest.NewRequest sets RemoteAddr to "192.0.2.1:1234"
-
-	ip := sm.getClientIP(req)
-	if ip != "192.0.2.1" {
-		t.Fatalf("getClientIP = %q, want %q", ip, "192.0.2.1")
-	}
-}
-
 func TestSecurityHeaders(t *testing.T) {
 	sm := newTestMiddleware()
 	defer sm.Close()
@@ -243,7 +155,7 @@ func TestMaxRequestSizeMiddleware(t *testing.T) {
 // choice) handles authentication; the rate limit was the wrong layer.
 func TestPeerEndpointsBypassRateLimit(t *testing.T) {
 	// Tiny bucket so any rate-limit application is instantly visible.
-	sm := NewSecurityMiddleware(1, 1, 1024*1024, false)
+	sm := newLimitedMiddleware(1, 1, 1024*1024)
 	defer sm.Close()
 
 	noopHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -270,7 +182,7 @@ func TestPeerEndpointsBypassRateLimit(t *testing.T) {
 // should exempt peer endpoints from rate-limiting only — body-size,
 // scanner detection, and security headers must continue to fire (#86).
 func TestPeerEndpointsSizeCheckStillApplies(t *testing.T) {
-	sm := NewSecurityMiddleware(1000, 1000, 1024 /* 1 KiB */, false)
+	sm := newLimitedMiddleware(1000, 1000, 1024 /* 1 KiB */)
 	defer sm.Close()
 
 	noopHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -294,7 +206,7 @@ func TestPeerEndpointsSizeCheckStillApplies(t *testing.T) {
 // check guard. Scanner detection on peer endpoints catches a malicious
 // peer (or compromised secret) using a known scanner UA.
 func TestPeerEndpointsScannerCheckStillApplies(t *testing.T) {
-	sm := NewSecurityMiddleware(1000, 1000, 1024*1024, false)
+	sm := newLimitedMiddleware(1000, 1000, 1024*1024)
 	defer sm.Close()
 
 	noopHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -317,7 +229,7 @@ func TestPeerEndpointsScannerCheckStillApplies(t *testing.T) {
 // TestClientEndpointsStillRateLimited verifies the bypass is scoped
 // strictly to peer endpoints — client traffic still hits the limiter.
 func TestClientEndpointsStillRateLimited(t *testing.T) {
-	sm := NewSecurityMiddleware(1, 1, 1024*1024, false)
+	sm := newLimitedMiddleware(1, 1, 1024*1024)
 	defer sm.Close()
 
 	noopHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

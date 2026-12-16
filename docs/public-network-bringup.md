@@ -66,6 +66,26 @@ A 502 is expected until the local stack starts. Do not route directly to the
 node container: the [ingress configuration](examples/public-network/nginx.conf)
 enforces the launch limits and excludes unsupported paths.
 
+### Client addresses and rate limits
+
+This is the ingress policy for client attribution on the roots (#159):
+
+1. Cloudflare terminates the visitor connection and sets
+   `CF-Connecting-IP`, replacing any value the visitor sent.
+2. The tunnel delivers to nginx on `127.0.0.1:18080`. nginx **replaces**
+   `X-Forwarded-For` and `X-Real-IP` with `$http_cf_connecting_ip`, so no
+   client-written forwarding header reaches the node.
+3. The node publishes no host port. Only nginx, on the compose network,
+   reaches it. `NODE_TRUST_PROXY: "true"` trusts private-range peers, which
+   covers that network and nothing public.
+4. The node limits each visitor (IPv4 address or IPv6 `/64`) and the node as
+   a whole; see [rate limits](configuration.md#rate-limits).
+
+Known gap: a LAN peer that reaches `18080` directly (the Docker-before-28
+exception above) can set `CF-Connecting-IP` itself and choose its rate-limit
+bucket. It is still subject to the node-wide limit and the nginx limits.
+Closing it needs the Docker upgrade or an nginx check of the tunnel source.
+
 ## Create and back up the intended authority on Kraid
 
 Initialization, the restored-backup check, first publication, full encrypted

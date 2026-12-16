@@ -43,6 +43,10 @@ import (
 const (
 	defaultTTLSeconds = 30 * 60
 	minimumTTLSeconds = cluster.MinTTLSeconds
+	// defaultGlobalRateLimit is the node-wide request ceiling (requests per
+	// second, across all clients) for rate-limited endpoints. It bounds what
+	// a client can get by spreading requests over many addresses (#221).
+	defaultGlobalRateLimit = 2000
 )
 
 // omegaLastRefreshGauge records the unix timestamp of the most recent
@@ -124,10 +128,20 @@ func main() {
 		minTTL = minimumTTLSeconds
 	}
 	rateLimit := envInt("NODE_RATE_LIMIT", 100)
+	if rateLimit <= 0 {
+		log.Fatalf("NODE_RATE_LIMIT must be a positive number of requests per second, got %d", rateLimit)
+	}
+	globalRateLimit := envInt("NODE_GLOBAL_RATE_LIMIT", defaultGlobalRateLimit)
+	if globalRateLimit <= 0 {
+		log.Fatalf("NODE_GLOBAL_RATE_LIMIT must be a positive number of requests per second, got %d", globalRateLimit)
+	}
 	maxStorageMB := envInt("NODE_MAX_STORAGE_MB", defaultStorageMB)
 	writeTimeout := envInt("NODE_WRITE_TIMEOUT", 5) // seconds
 	clusterSecret := os.Getenv("NODE_CLUSTER_SECRET")
-	trustProxy := strings.EqualFold(os.Getenv("NODE_TRUST_PROXY"), "true")
+	trustedProxies, trustProxyErr := node.ParseTrustedProxies(os.Getenv("NODE_TRUST_PROXY"))
+	if trustProxyErr != nil {
+		log.Fatalf("NODE_TRUST_PROXY: %v", trustProxyErr)
+	}
 	enclave := os.Getenv("NODE_ENCLAVE") // default: "default"
 	network := os.Getenv("NODE_NETWORK")
 	if network == "" {
@@ -287,12 +301,16 @@ func main() {
 	}
 
 	// Initialize security middleware
-	securityMW := node.NewSecurityMiddleware(
-		rateLimit,
-		rateLimit*2,  // burst = 2x rate
-		10*1024*1024, // 10MB max request size
-		trustProxy,
-	)
+	securityMW := node.NewSecurityMiddleware(node.SecurityConfig{
+		RateLimit: node.RateLimiterConfig{
+			PerClientRate:  rateLimit,
+			PerClientBurst: rateLimit * 2,
+			GlobalRate:     globalRateLimit,
+			GlobalBurst:    globalRateLimit * 2,
+		},
+		MaxRequestSize: 10 * 1024 * 1024,
+		TrustedProxies: trustedProxies,
+	})
 	server.securityMW = securityMW
 
 	peerCount := len(bootstrapNodes)
@@ -305,6 +323,7 @@ func main() {
 	} else {
 		logging.Info("  Gossip authentication: none (open mode)")
 	}
+	logging.Info("  Rate limit: %d/s per client, %d/s per node. Trusted proxies: %s", rateLimit, globalRateLimit, trustedProxies)
 	if pprofEnabled {
 		logging.Info("  pprof: enabled on %s (do not expose in untrusted environments)", pprofAddr)
 	}

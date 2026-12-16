@@ -73,17 +73,57 @@ and resource accounting remain tracked in #177/#178 and #217.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `NODE_CLUSTER_SECRET` | Empty | Optional shared HMAC secret for peer traffic; does not authenticate clients. |
-| `NODE_RATE_LIMIT` | `100` | HTTP requests per second per source IP. |
-| `NODE_TRUST_PROXY` | `false` | Trust forwarded client-IP headers when `true`. |
+| `NODE_RATE_LIMIT` | `100` | HTTP requests per second per client (burst: twice this). Must be positive. |
+| `NODE_GLOBAL_RATE_LIMIT` | `2000` | HTTP requests per second across all clients (burst: twice this). Must be positive. |
+| `NODE_TRUST_PROXY` | `false` | Proxies whose forwarding headers are believed: `false`, `true` (loopback and private ranges), or a list of addresses and CIDR prefixes. |
 | `NODE_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`. |
 | `NODE_STREAM` | Enabled | Set to `off` to disable `/v1/stream`. See [stream limits](api.md#live-stream). |
 | `NODE_STATE_DIR` | `$HOME/.sopholeth/state` | Persistent service-owned state; HTTPS trust lives in its `discovery/` subdirectory. |
 | `NODE_PPROF_ENABLED` | `false` | Enable a separate profiling listener. |
 | `NODE_PPROF_ADDR` | `127.0.0.1:6060` | Profiling listener address. |
 
-Trust proxy headers only when requests arrive through a trusted proxy that
-controls those headers. Keep profiling reachable only through an operator
-access path.
+### Rate limits
+
+A client is one IPv4 address or one IPv6 `/64`: rotating addresses inside a
+`/64` shares one limit. An IPv4-mapped IPv6 address counts as its IPv4
+address. The node-wide limit caps what many clients get together, so
+spreading requests over many addresses or prefixes gains nothing past it. A
+client over its own limit does not use up the node-wide limit. Both refuse
+with `429` and `Retry-After: 1`; they are counted separately in
+`http_rate_limited_requests_total` and
+`http_global_rate_limited_requests_total`. Peer gossip and bootstrap are not
+rate-limited.
+
+The node keeps at most 65,536 client entries (about 10 MiB), evicting the
+least recently used. An evicted client starts again with a full allowance;
+eviction never refuses a request.
+
+### Trusted proxies
+
+By default the node attributes each request to the address of the TCP
+connection and ignores `X-Forwarded-For` and `X-Real-IP`. A client can write
+those headers, so the node believes them only when the connection comes from
+a proxy listed in `NODE_TRUST_PROXY`:
+
+- `true` trusts loopback, RFC 1918, link-local and IPv6 ULA addresses: a
+  reverse proxy on the same host or Docker network.
+- A comma-separated list, such as `10.0.0.2,fd00::/8`, trusts exactly those
+  addresses and prefixes. Use it for a proxy at a public address, or to
+  narrow `true`. An invalid entry stops the node at startup.
+
+From a trusted proxy the node reads `X-Forwarded-For` right to left and uses
+the first address that is not a trusted proxy; anything left of it was
+written by the client. If the header is missing, a parsed `X-Real-IP` is used
+instead. A malformed entry ends the walk at the last trusted hop. A
+connection from any other address is attributed to that address whatever
+its headers say.
+
+Trusting a proxy is only safe if clients cannot reach the node except
+through it, and the proxy itself sets the forwarding headers rather than
+passing on the client's. See the
+[public ingress policy](public-network-bringup.md#client-addresses-and-rate-limits).
+
+Keep profiling reachable only through an operator access path.
 
 Keep `NODE_STATE_DIR` persistent and owned by the service account. It stores
 public metadata and rollback history, never signing keys or application
