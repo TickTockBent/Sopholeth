@@ -42,6 +42,10 @@ const (
 // optional HMAC signing/verification, and a ping/pong heartbeat. A single
 // internal goroutine reads frames and dispatches handlers; writes are
 // serialized through writeMu. All public methods are safe for concurrent use.
+//
+// Every goroutine a Connection starts (the read loop, the heartbeat loop and
+// the gossip writer) is tracked, and Wait blocks until all of them have
+// returned. Once the connection is torn down no new ones start (#142).
 type Connection struct {
 	ws            *websocket.Conn
 	clusterSecret string
@@ -54,6 +58,13 @@ type Connection struct {
 	// stops the gossip writer goroutine.
 	done     chan struct{}
 	doneOnce sync.Once
+
+	// goroutines counts the goroutines this connection started. lifeMu
+	// orders goroutines.Add against close(done): a goroutine starts only
+	// while done is open, so once done is closed the count can only fall and
+	// Wait cannot race an Add.
+	lifeMu     sync.Mutex
+	goroutines sync.WaitGroup
 
 	// gossipQueue feeds the writer goroutine that QueueGossip starts on
 	// first use, so fan-out callers never wait on socket I/O.
@@ -109,7 +120,41 @@ func newUnstartedConnection(ws *websocket.Conn, clusterSecret string) *Connectio
 
 // startReading starts the read loop. Call it once.
 func (c *Connection) startReading() {
-	go c.readLoop()
+	c.spawn(c.readLoop)
+}
+
+// spawn runs fn in a tracked goroutine unless the connection is already torn
+// down, and reports whether it started.
+func (c *Connection) spawn(fn func()) bool {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	select {
+	case <-c.done:
+		return false
+	default:
+	}
+	c.goroutines.Add(1)
+	go func() {
+		defer c.goroutines.Done()
+		fn()
+	}()
+	return true
+}
+
+// Done returns a channel that is closed once the connection is torn down, by
+// either side.
+func (c *Connection) Done() <-chan struct{} { return c.done }
+
+// Wait blocks until the connection is torn down and every goroutine it
+// started has returned. After Wait returns the connection makes no further
+// writes to the socket and runs no further handlers. It does not close the
+// connection itself: call Close or Terminate first, or Wait until the peer
+// hangs up. Do not call Wait from a handler the connection runs (its message,
+// attachment, close or error handlers): those run on the read loop, which
+// Wait would then wait for.
+func (c *Connection) Wait() {
+	<-c.done
+	c.goroutines.Wait()
 }
 
 // handlerEntry wraps a multi-subscriber lifecycle callback with a stable ID
@@ -233,7 +278,7 @@ func (c *Connection) QueueGossip(msg *gossip.Message) bool {
 	if c.closed.Load() {
 		return false
 	}
-	c.writerOnce.Do(func() { go c.gossipWriter() })
+	c.writerOnce.Do(func() { c.spawn(c.gossipWriter) })
 	select {
 	case c.gossipQueue <- msg:
 		return true
@@ -261,8 +306,11 @@ func (c *Connection) gossipWriter() {
 	}
 }
 
-// markDone closes done exactly once.
+// markDone closes done exactly once. It holds lifeMu so that no goroutine
+// starts after done is closed (see spawn).
 func (c *Connection) markDone() {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
 	c.doneOnce.Do(func() { close(c.done) })
 }
 
@@ -304,7 +352,7 @@ func (c *Connection) StartHeartbeat() {
 	if !c.heartbeatStarted.CompareAndSwap(false, true) {
 		return
 	}
-	go c.heartbeatLoop()
+	c.spawn(c.heartbeatLoop)
 }
 
 // StopHeartbeat halts the heartbeat goroutine. Idempotent.

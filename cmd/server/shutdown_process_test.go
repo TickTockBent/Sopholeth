@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -15,14 +17,21 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
+
+	"sopholeth/internal/transport/ws"
 )
 
-// TestStandaloneSIGTERMDrainsInFlightRequest runs the real node binary,
+// TestStandaloneSIGTERMDrainsInFlightRequest runs the real node binary as a
+// substrate with an attached WebSocket child and a live SSE subscriber,
 // starts a PUT whose body arrives slowly, sends SIGTERM while the body is
 // still in flight, and then finishes the body. The process must answer the
-// PUT, finish its shutdown sequence, log "Shutdown complete." only after
-// that, and exit 0 (#151). Before the fix main returned as soon as Serve
-// did, so the process exited mid-drain and the PUT got no response.
+// PUT, end the stream, send the child goodbye and then a close frame, log
+// "Shutdown complete." only after that, and exit 0 (#151, #142). Before
+// #151 main returned as soon as Serve did, so the process exited mid-drain
+// and the PUT got no response; before #142 the child's hijacked socket was
+// never closed by the node.
 func TestStandaloneSIGTERMDrainsInFlightRequest(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs the node binary")
@@ -42,6 +51,7 @@ func TestStandaloneSIGTERMDrainsInFlightRequest(t *testing.T) {
 		"NODE_HTTP_PORT="+strconv.Itoa(port),
 		"NODE_LOG_LEVEL=info",
 		"NODE_MAX_STORAGE_MB=16",
+		"NODE_INBOUND=true",
 	)
 	var output lockedBuffer
 	node.Stdout = &output
@@ -60,6 +70,9 @@ func TestStandaloneSIGTERMDrainsInFlightRequest(t *testing.T) {
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	waitForHealthy(t, baseURL+"/v1/health", exited, &output)
+
+	child := attachWebSocketChild(t, port)
+	streamEnded := openStream(t, baseURL+"/v1/stream")
 
 	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
@@ -106,6 +119,103 @@ func TestStandaloneSIGTERMDrainsInFlightRequest(t *testing.T) {
 	if !strings.Contains(logs, "Shutdown complete.") {
 		t.Fatalf("no \"Shutdown complete.\" in node output:\n%s", logs)
 	}
+
+	select {
+	case <-streamEnded:
+	case <-time.After(time.Second):
+		t.Fatalf("SSE stream still open after the node exited\nnode output:\n%s", logs)
+	}
+	childResult := <-child
+	if !childResult.sawGoodbye {
+		t.Fatalf("WebSocket child got no goodbye before the socket ended\nnode output:\n%s", logs)
+	}
+	if childResult.closeCode != websocket.CloseGoingAway {
+		t.Fatalf("WebSocket child close code %d, want %d (the node closes the hijacked socket)\nnode output:\n%s",
+			childResult.closeCode, websocket.CloseGoingAway, logs)
+	}
+	goodbyeLine := strings.Index(logs, "Sending goodbye to 1 attached transients")
+	completeLine := strings.Index(logs, "Shutdown complete.")
+	if goodbyeLine < 0 || goodbyeLine > completeLine {
+		t.Fatalf("goodbye to the child not logged before \"Shutdown complete.\"\nnode output:\n%s", logs)
+	}
+}
+
+type childOutcome struct {
+	sawGoodbye bool
+	closeCode  int // 0 if the socket ended without a close frame
+}
+
+// attachWebSocketChild dials /v1/ws as a transient, completes the hello and
+// welcome handshake, and then reads in the background until the socket ends.
+func attachWebSocketChild(t *testing.T, port int) <-chan childOutcome {
+	t.Helper()
+	dialer := &websocket.Dialer{HandshakeTimeout: 2 * time.Second}
+	raw, resp, err := dialer.Dial(fmt.Sprintf("ws://127.0.0.1:%d/v1/ws", port), nil)
+	if err != nil {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		t.Fatalf("dial /v1/ws: %v", err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	payload, _ := json.Marshal(ws.HelloPayload{NodeID: "shutdown-test-child", Enclave: "default"})
+	frame, _ := json.Marshal(ws.AttachmentMessage{Type: ws.AttachmentTypeHello, Payload: payload})
+	if err := raw.WriteMessage(websocket.TextMessage, frame); err != nil {
+		t.Fatalf("send hello: %v", err)
+	}
+	_ = raw.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var welcome ws.AttachmentMessage
+	if _, data, err := raw.ReadMessage(); err != nil || json.Unmarshal(data, &welcome) != nil || welcome.Type != ws.AttachmentTypeWelcome {
+		t.Fatalf("expected welcome, got %q (err %v)", welcome.Type, err)
+	}
+
+	outcome := make(chan childOutcome, 1)
+	go func() {
+		var result childOutcome
+		_ = raw.SetReadDeadline(time.Now().Add(30 * time.Second))
+		for {
+			_, data, err := raw.ReadMessage()
+			if err != nil {
+				var closeErr *websocket.CloseError
+				if errors.As(err, &closeErr) {
+					result.closeCode = closeErr.Code
+				}
+				outcome <- result
+				return
+			}
+			var env ws.AttachmentMessage
+			if json.Unmarshal(data, &env) == nil && env.Type == ws.AttachmentTypeGoodbye {
+				result.sawGoodbye = true
+			}
+		}
+	}()
+	return outcome
+}
+
+// openStream subscribes to the SSE stream and returns a channel that is
+// closed when the stream's body ends.
+func openStream(t *testing.T, streamURL string) <-chan struct{} {
+	t.Helper()
+	resp, err := http.Get(streamURL)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("open stream: status %d", resp.StatusCode)
+	}
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		defer resp.Body.Close()
+		buffer := make([]byte, 4096)
+		for {
+			if _, err := resp.Body.Read(buffer); err != nil {
+				return
+			}
+		}
+	}()
+	return ended
 }
 
 func freeTCPPort(t *testing.T) int {
