@@ -12,7 +12,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -941,16 +940,21 @@ func (s *HTTPServer) wsHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // bindWSConnection sets up the gossip dispatch on a freshly accepted child
-// connection. Called from ws.Handler's onAccept.
+// connection and hands the connection to the tree manager, which owns it from
+// then on: it closes the connection if no hello arrives in time or when the
+// node shuts down, and Stop waits for its goroutines (#142). Called from
+// ws.Handler's onAccept, before the read loop starts.
 func (s *HTTPServer) bindWSConnection(conn *ws.Connection) {
-	// One-shot hello handler: install the gossip dispatch only after a
-	// valid hello arrives. Until then ignore everything (matches the TS
-	// reference's gate at handleUpgrade attachment handler).
-	helloDone := make(chan struct{})
-	var helloOnce sync.Once
+	// Hello handler: install the gossip dispatch only after a valid hello
+	// arrives. Until then ignore everything (matches the TS reference's
+	// gate at handleUpgrade attachment handler). Only the first hello is
+	// processed; the read loop runs handlers one at a time, so the flag
+	// needs no lock.
+	helloReceived := make(chan struct{})
+	helloSeen := false
 
-	removeHello := conn.AddAttachmentHandler(func(msg *ws.AttachmentMessage) {
-		if msg.Type != ws.AttachmentTypeHello {
+	conn.AddAttachmentHandler(func(msg *ws.AttachmentMessage) {
+		if msg.Type != ws.AttachmentTypeHello || helloSeen {
 			return
 		}
 		var h ws.HelloPayload
@@ -959,7 +963,8 @@ func (s *HTTPServer) bindWSConnection(conn *ws.Connection) {
 			conn.Close(1003, "bad hello")
 			return
 		}
-		helloOnce.Do(func() { close(helloDone) })
+		helloSeen = true
+		close(helloReceived)
 		if !s.treeManager.HandleHello(conn, &h) {
 			// HandleHello already sent goodbye-with-alternatives and is
 			// scheduling close. Bail.
@@ -982,18 +987,7 @@ func (s *HTTPServer) bindWSConnection(conn *ws.Connection) {
 		})
 	})
 
-	// If hello never arrives within 30s, close. Mirrors the TS reference's
-	// silent-attachment ceiling.
-	go func() {
-		select {
-		case <-helloDone:
-			removeHello()
-		case <-time.After(30 * time.Second):
-			if !conn.IsClosed() {
-				logging.Warn("WS attach: no hello within 30s, closing")
-				conn.Close(1002, "no hello")
-			}
-			removeHello()
-		}
-	}()
+	// The manager closes the connection if hello never arrives within its
+	// hello timeout (30s, the TS reference's silent-attachment ceiling).
+	s.treeManager.AdoptInbound(conn, helloReceived)
 }

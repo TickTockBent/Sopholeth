@@ -68,6 +68,17 @@
   exits at once. MCP mode already waited.
 - `ClusterNode.Stop` now closes the local store as well as stopping gossip,
   which ends the store's cleanup worker and its stream subscriptions.
+- Close and join WebSocket connections on shutdown (#142). `http.Server`
+  does not track hijacked sockets, and `tree.Manager.Stop` used to send
+  children a goodbye and forget them, so a child saw its socket drop without
+  a close frame when the process exited, and `Stop` waited only for the
+  reattach loop. The tree manager now owns every accepted `/v1/ws`
+  connection, runs the 30s no-hello watchdog itself, and on `Stop` sends
+  children goodbye, then a `1001` close frame, closes silent connections and
+  the parent, and returns only after every connection's read loop,
+  heartbeat and send queue goroutine has exited. Goodbyes and closes go out
+  in parallel, so a stalled child costs one write timeout, not one each.
+  `Stop` is safe to call more than once.
 
 ### Replication
 

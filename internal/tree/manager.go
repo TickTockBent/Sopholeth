@@ -67,6 +67,10 @@ const (
 	// redirectCloseDelay gives a rejected hello time to receive the goodbye
 	// frame before the substrate hangs up the socket.
 	redirectCloseDelay = 500 * time.Millisecond
+
+	// HelloTimeout is how long an accepted inbound connection may stay
+	// silent before the substrate closes it for never sending hello.
+	HelloTimeout = 30 * time.Second
 )
 
 // Role identifies the resolved node role.
@@ -103,6 +107,9 @@ type Options struct {
 	MaxChildren   int    // 0 disables inbound attachments
 	ClusterSecret string // empty → open-cluster mode (no HMAC)
 	Dialer        Dialer // nil → ws.ConnectToSubstrate
+	// HelloTimeout bounds how long an adopted inbound connection may go
+	// without a hello (AdoptInbound). 0 → HelloTimeout.
+	HelloTimeout time.Duration
 }
 
 // Manager tracks the substrate/transient tree state for one node.
@@ -110,6 +117,16 @@ type Options struct {
 // All public methods are safe for concurrent use. Children are tracked by
 // node ID; close-of-child cleans up automatically through an AddCloseHandler
 // installed during HandleHello.
+//
+// Goroutine ownership (#142): every goroutine the manager starts is counted
+// in wg, and Stop waits for wg. That covers the reattach loop, the delayed
+// close of a redirected hello, and one supervisor per connection the manager
+// owns: each inbound connection handed over with AdoptInbound and each parent
+// connection that completes a handshake. A supervisor closes its connection
+// when the manager stops (or, for an inbound connection, when no hello
+// arrives in time) and then waits for the connection's own goroutines
+// (ws.Connection.Wait). So once Stop returns, no owned socket is open and no
+// goroutine in the tree or WebSocket path is still running.
 type Manager struct {
 	local  *gossip.Node
 	gossip Peerer
@@ -145,7 +162,9 @@ type Manager struct {
 	// wiring its own OnMessage.
 	parentDispatch func(*gossip.Message)
 
-	stopOnce   sync.Once
+	stopOnce sync.Once
+	// stopping is set under mu, and goTracked checks it under mu before
+	// wg.Add, so no goroutine is added to wg once Stop has begun waiting.
 	stopping   atomic.Bool
 	stopCh     chan struct{}
 	stopCtx    context.Context
@@ -158,6 +177,9 @@ type Manager struct {
 func NewManager(local *gossip.Node, peers Peerer, opts Options) *Manager {
 	if opts.Dialer == nil {
 		opts.Dialer = ws.ConnectToSubstrate
+	}
+	if opts.HelloTimeout <= 0 {
+		opts.HelloTimeout = HelloTimeout
 	}
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 	m := &Manager{
@@ -271,6 +293,12 @@ func (m *Manager) HandleHello(conn *ws.Connection, hello *ws.HelloPayload) bool 
 		hello.Enclave = "default"
 	}
 	m.mu.Lock()
+	if m.stopping.Load() {
+		m.mu.Unlock()
+		logging.Info("Rejecting attachment from %s: shutting down", hello.NodeID)
+		conn.Close(1001, "shutting down")
+		return false
+	}
 	if m.opts.MaxChildren == 0 {
 		m.mu.Unlock()
 		logging.Info("Rejecting attachment from %s: attachments disabled (MaxChildren=0)", hello.NodeID)
@@ -321,12 +349,89 @@ func (m *Manager) sendRedirect(conn *ws.Connection, requestedEnclave, reason str
 	if err := conn.SendAttachment(ws.AttachmentTypeGoodbye, goodbye); err != nil {
 		logging.Debug("Send redirect goodbye failed: %v", err)
 	}
-	go func() {
-		time.Sleep(redirectCloseDelay)
-		if !conn.IsClosed() {
-			conn.Close(1000, "redirected")
+	started := m.goTracked(func() {
+		t := time.NewTimer(redirectCloseDelay)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-m.stopCh:
+		case <-conn.Done():
+			return
 		}
+		conn.Close(1000, "redirected")
+	})
+	if !started {
+		conn.Close(1000, "redirected")
+	}
+}
+
+// goTracked runs fn in a goroutine counted in wg, unless Stop has begun, and
+// reports whether it started.
+func (m *Manager) goTracked(fn func()) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopping.Load() {
+		return false
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		fn()
 	}()
+	return true
+}
+
+// AdoptInbound hands an accepted inbound connection to the manager, which
+// then owns it: if helloReceived is not closed within the hello timeout the
+// connection is closed for silence, and when the manager stops it is closed
+// (after a goodbye, if it became a child). Stop waits for the connection's
+// goroutines either way. Call it from ws.Handler's onAccept, before the read
+// loop starts. If the manager is already stopping the connection is closed
+// at once.
+func (m *Manager) AdoptInbound(conn *ws.Connection, helloReceived <-chan struct{}) {
+	started := m.goTracked(func() {
+		timer := time.NewTimer(m.opts.HelloTimeout)
+		defer timer.Stop()
+		hello := helloReceived
+		for {
+			select {
+			case <-hello:
+				hello = nil
+				timer.Stop()
+				continue
+			case <-timer.C:
+				if hello != nil {
+					logging.Warn("WS attach: no hello within %v, closing", m.opts.HelloTimeout)
+					conn.Close(1002, "no hello")
+				}
+				continue
+			case <-m.stopCh:
+				conn.Close(1001, "shutting down")
+			case <-conn.Done():
+			}
+			break
+		}
+		conn.Wait()
+	})
+	if !started {
+		conn.Close(1001, "shutting down")
+	}
+}
+
+// superviseParent owns a parent connection that completed a handshake: it
+// closes the connection when the manager stops and waits for its goroutines.
+func (m *Manager) superviseParent(conn *ws.Connection) {
+	started := m.goTracked(func() {
+		select {
+		case <-m.stopCh:
+			conn.Close(1000, "shutting down")
+		case <-conn.Done():
+		}
+		conn.Wait()
+	})
+	if !started {
+		conn.Close(1000, "shutting down")
+	}
 }
 
 // Attach completes the hello/welcome handshake from the transient side over
@@ -424,10 +529,15 @@ func (m *Manager) attach(ctx context.Context, conn *ws.Connection, timeout time.
 	// parentDispatch was installed before SendAttachment to close the
 	// post-welcome dispatch race; nothing to wire here.
 	m.mu.Lock()
+	if m.stopping.Load() {
+		m.mu.Unlock()
+		return nil, errors.New("tree manager stopping")
+	}
 	m.parent = conn
 	m.role = RoleTransient
 	m.lastKnownAlts = buildAltsFromTopology(welcome.Topology, string(m.local.ID), m.local.Enclave)
 	m.mu.Unlock()
+	m.superviseParent(conn)
 	conn.SetRemote(welcome.YourPosition.ParentID, m.local.Enclave)
 
 	// Install long-lived handlers. The identity guards prevent a stale
@@ -488,11 +598,8 @@ func (m *Manager) StartAttach() {
 // to one running loop. The loop runs in its own goroutine tracked by m.wg
 // so Stop() can wait for clean exit before returning.
 func (m *Manager) triggerReattach(supplied []ws.AlternativeParent) {
-	if m.stopping.Load() {
-		return
-	}
 	m.mu.Lock()
-	if m.reattachInFlight {
+	if m.stopping.Load() || m.reattachInFlight {
 		m.mu.Unlock()
 		return
 	}
@@ -609,6 +716,7 @@ func (m *Manager) tryAlternatives(alts []ws.AlternativeParent, perAttemptTimeout
 			if !conn.IsClosed() {
 				conn.Close(1000, "")
 			}
+			conn.Wait()
 			continue
 		}
 		// Race guard: the conn might have dropped between welcome and now.
@@ -731,11 +839,19 @@ func (m *Manager) SendGoodbyeToChildren(reason string) {
 	payload := ws.GoodbyePayload{Reason: reason, AlternativeParents: alts}
 
 	logging.Info("Sending goodbye to %d attached transients (%d alternatives)", len(conns), len(alts))
+	// One goroutine per child, so a stalled child costs at most one write
+	// timeout in total rather than one each.
+	var sends sync.WaitGroup
 	for i, c := range conns {
-		if err := c.SendAttachment(ws.AttachmentTypeGoodbye, payload); err != nil {
-			logging.Debug("Failed to send goodbye to %s: %v", ids[i], err)
-		}
+		sends.Add(1)
+		go func() {
+			defer sends.Done()
+			if err := c.SendAttachment(ws.AttachmentTypeGoodbye, payload); err != nil {
+				logging.Debug("Failed to send goodbye to %s: %v", ids[i], err)
+			}
+		}()
 	}
+	sends.Wait()
 }
 
 // GetAlternativeSubstrates returns up to 5 candidate substrates for redirects
@@ -770,23 +886,59 @@ func (m *Manager) getAlternativeSubstrates(enclave string) []ws.AlternativeParen
 	return out
 }
 
-// Stop tears the manager down: signals the reattach loop to exit, sends
-// goodbye to children, and closes the active parent connection. Safe to
-// call more than once. Children are *not* closed here — the HTTP server
-// layer owns those sockets.
+// Stop tears the manager down and returns once it is down. It sends goodbye
+// with alternatives to every child, then closes every connection it owns
+// (children, adopted inbound connections that never became children, the
+// parent), stops the reattach loop, and waits for all of their goroutines
+// (#142). HTTP Server.Shutdown does not track hijacked WebSockets, so this is
+// what closes them. Safe to call more than once and from several goroutines;
+// every call returns after the first has finished.
+//
+// The time Stop takes is bounded by the WebSocket write timeout: goodbyes go
+// out in parallel, and so do the close frames.
 func (m *Manager) Stop() {
 	m.stopOnce.Do(func() {
-		m.stopping.Store(true)
-		close(m.stopCh)
-		m.stopCancel()
-		m.SendGoodbyeToChildren("shutdown")
 		m.mu.Lock()
+		m.stopping.Store(true)
 		parent := m.parent
 		m.parent = nil
-		m.children = make(map[string]*ws.Connection)
 		m.mu.Unlock()
-		if parent != nil && !parent.IsClosed() {
+
+		// Goodbye before stopCh closes: the supervisors close their
+		// connections on stopCh, and a child should read the goodbye and its
+		// alternatives before the close frame.
+		m.SendGoodbyeToChildren("shutdown")
+		close(m.stopCh)
+		m.stopCancel()
+		if parent != nil {
 			parent.Close(1000, "shutting down")
+		}
+
+		// Children registered through HandleHello without AdoptInbound have
+		// no supervisor; close and join them here.
+		m.mu.Lock()
+		children := make([]*ws.Connection, 0, len(m.children))
+		for _, c := range m.children {
+			children = append(children, c)
+		}
+		m.mu.Unlock()
+		// In parallel: Close blocks on a stalled peer for up to the write
+		// timeout, and concurrent Close calls on one connection wait for the
+		// first, so a sequential loop would add those delays up.
+		var closers sync.WaitGroup
+		for _, c := range children {
+			closers.Add(1)
+			go func() {
+				defer closers.Done()
+				c.Close(1001, "shutting down")
+			}()
+		}
+		closers.Wait()
+		for _, c := range children {
+			c.Wait()
+		}
+		if parent != nil {
+			parent.Wait()
 		}
 		m.wg.Wait()
 	})
