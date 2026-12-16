@@ -50,7 +50,10 @@ func newStalledQuorumServerWithWriteTimeout(t *testing.T, maxStorageBytes int64,
 		t.Fatal("bootstrap registration of the silent peer rejected")
 	}
 
-	securityMW := node.NewSecurityMiddleware(1000, 2000, 10*1024*1024, false)
+	securityMW := node.NewSecurityMiddleware(node.SecurityConfig{
+		RateLimit:      node.RateLimiterConfig{PerClientRate: 1000, PerClientBurst: 2000, GlobalRate: 100000, GlobalBurst: 200000},
+		MaxRequestSize: 10 * 1024 * 1024,
+	})
 	t.Cleanup(func() {
 		securityMW.Close()
 		clusterNode.Stop()

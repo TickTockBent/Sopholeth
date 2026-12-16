@@ -136,8 +136,8 @@ the subscriber; writes continue. Each network write has a five-second deadline. 
 add memory overhead beyond the payload storage capacity setting.
 
 `NODE_STREAM=off` makes the endpoint return `404`. The connection limit
-returns `503` with `Retry-After: 5`. Normal request admission/rate limits and
-CORS apply; the stream bypasses the ordinary 30-second response timeout.
+returns `503` with `Retry-After: 5`. Normal request admission,
+[rate limits](configuration.md#rate-limits) and CORS apply; the stream bypasses the ordinary 30-second response timeout.
 PUTs bypass it too: the request body must arrive within 30 seconds, and
 `NODE_WRITE_TIMEOUT` bounds the quorum wait.
 Responses set `Cache-Control: no-store` and `X-Accel-Buffering: no`.
@@ -154,6 +154,11 @@ Responses set `Cache-Control: no-store` and `X-Accel-Buffering: no`.
 | `POST /v1/bootstrap` | Peer bootstrap; gated by root status in public mode. |
 | `POST /v1/gossip/message` | Peer gossip transport. |
 | `GET /v1/ws` | WebSocket upgrade for substrate attachments. |
+
+Client endpoints are rate-limited per client and per node and return `429`
+with `Retry-After: 1` when a limit is reached; see
+[rate limits](configuration.md#rate-limits). `/v1/gossip/message` and
+`/v1/bootstrap` are not rate-limited.
 
 Gossip and WebSocket traffic use the HTTP port. There is no separate gossip
 listener. Health alone does not establish replication, quorum, or public

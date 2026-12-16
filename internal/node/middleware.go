@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -17,108 +16,19 @@ type contextKey string
 
 const clientIPKey contextKey = "client_ip"
 
-// RateLimiter implements a simple token bucket rate limiter per IP
-type RateLimiter struct {
-	buckets map[string]*tokenBucket
-	mutex   sync.RWMutex
-	rate    int // requests per second
-	burst   int // max burst size
-	cleanup chan struct{}
-}
-
-type tokenBucket struct {
-	tokens     int
-	lastRefill time.Time
-	mutex      sync.Mutex
-}
-
-func NewRateLimiter(rate, burst int) *RateLimiter {
-	rl := &RateLimiter{
-		buckets: make(map[string]*tokenBucket),
-		rate:    rate,
-		burst:   burst,
-		cleanup: make(chan struct{}),
-	}
-
-	go rl.cleanupStaleEntries()
-	return rl
-}
-
-func (rl *RateLimiter) Allow(ip string) bool {
-	rl.mutex.Lock()
-	bucket, exists := rl.buckets[ip]
-	if !exists {
-		bucket = &tokenBucket{
-			tokens:     rl.burst,
-			lastRefill: time.Now(),
-		}
-		rl.buckets[ip] = bucket
-	}
-	rl.mutex.Unlock()
-
-	bucket.mutex.Lock()
-	defer bucket.mutex.Unlock()
-
-	// Refill tokens based on time elapsed
-	now := time.Now()
-	elapsed := now.Sub(bucket.lastRefill)
-	tokensToAdd := int(elapsed.Seconds() * float64(rl.rate))
-
-	if tokensToAdd > 0 {
-		bucket.tokens += tokensToAdd
-		if bucket.tokens > rl.burst {
-			bucket.tokens = rl.burst
-		}
-		bucket.lastRefill = now
-	}
-
-	if bucket.tokens > 0 {
-		bucket.tokens--
-		return true
-	}
-
-	return false
-}
-
-func (rl *RateLimiter) cleanupStaleEntries() {
-	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			rl.mutex.Lock()
-			cutoff := time.Now().Add(-10 * time.Minute)
-			for ip, bucket := range rl.buckets {
-				bucket.mutex.Lock()
-				if bucket.lastRefill.Before(cutoff) {
-					delete(rl.buckets, ip)
-				}
-				bucket.mutex.Unlock()
-			}
-			rl.mutex.Unlock()
-		case <-rl.cleanup:
-			return
-		}
-	}
-}
-
-func (rl *RateLimiter) Close() {
-	close(rl.cleanup)
-}
-
 // SecurityMiddleware provides various security features
 type SecurityMiddleware struct {
 	rateLimiter    *RateLimiter
 	maxRequestSize int64
-	trustProxy     bool
+	trustedProxies TrustedProxies
 	metrics        *SecurityMetrics
 }
 
 type SecurityMetrics struct {
-	rateLimitedRequests prometheus.Counter
-	oversizedRequests   prometheus.Counter
-	suspiciousRequests  prometheus.Counter
+	rateLimitedRequests       prometheus.Counter
+	globalRateLimitedRequests prometheus.Counter
+	oversizedRequests         prometheus.Counter
+	suspiciousRequests        prometheus.Counter
 }
 
 var (
@@ -131,7 +41,11 @@ func newSecurityMetrics() *SecurityMetrics {
 		sharedSecurityMetrics = &SecurityMetrics{
 			rateLimitedRequests: prometheus.NewCounter(prometheus.CounterOpts{
 				Name: "http_rate_limited_requests_total",
-				Help: "Total number of rate-limited requests",
+				Help: "Total number of requests refused by the per-client rate limit",
+			}),
+			globalRateLimitedRequests: prometheus.NewCounter(prometheus.CounterOpts{
+				Name: "http_global_rate_limited_requests_total",
+				Help: "Total number of requests refused by the node-wide rate ceiling",
 			}),
 			oversizedRequests: prometheus.NewCounter(prometheus.CounterOpts{
 				Name: "http_oversized_requests_total",
@@ -144,6 +58,7 @@ func newSecurityMetrics() *SecurityMetrics {
 		}
 		prometheus.MustRegister(
 			sharedSecurityMetrics.rateLimitedRequests,
+			sharedSecurityMetrics.globalRateLimitedRequests,
 			sharedSecurityMetrics.oversizedRequests,
 			sharedSecurityMetrics.suspiciousRequests,
 		)
@@ -151,11 +66,18 @@ func newSecurityMetrics() *SecurityMetrics {
 	return sharedSecurityMetrics
 }
 
-func NewSecurityMiddleware(rateLimit, burst int, maxRequestSize int64, trustProxy bool) *SecurityMiddleware {
+// SecurityConfig configures NewSecurityMiddleware.
+type SecurityConfig struct {
+	RateLimit      RateLimiterConfig
+	MaxRequestSize int64
+	TrustedProxies TrustedProxies
+}
+
+func NewSecurityMiddleware(config SecurityConfig) *SecurityMiddleware {
 	return &SecurityMiddleware{
-		rateLimiter:    NewRateLimiter(rateLimit, burst),
-		maxRequestSize: maxRequestSize,
-		trustProxy:     trustProxy,
+		rateLimiter:    NewRateLimiter(config.RateLimit),
+		maxRequestSize: config.MaxRequestSize,
+		trustedProxies: config.TrustedProxies,
 		metrics:        newSecurityMetrics(),
 	}
 }
@@ -184,11 +106,22 @@ func (sm *SecurityMiddleware) Middleware(next http.Handler) http.Handler {
 		sm.applySecurityHeaders(w)
 
 		// Check rate limiting (peer endpoints exempt — see peerEndpoints comment)
-		clientIP := sm.getClientIP(r)
+		clientAddr, clientAddrKnown := sm.trustedProxies.clientAddr(r)
+		clientIP := r.RemoteAddr
+		if clientAddrKnown {
+			clientIP = clientAddr.String()
+		}
 		if !peerEndpoints[r.URL.Path] {
-			if !sm.rateLimiter.Allow(clientIP) {
+			switch sm.rateLimiter.Allow(clientAddr) {
+			case LimitClient:
 				sm.metrics.rateLimitedRequests.Inc()
+				w.Header().Set("Retry-After", "1")
 				http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
+				return
+			case LimitGlobal:
+				sm.metrics.globalRateLimitedRequests.Inc()
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "Node is busy", http.StatusTooManyRequests)
 				return
 			}
 		}
@@ -226,28 +159,12 @@ func (sm *SecurityMiddleware) applySecurityHeaders(w http.ResponseWriter) {
 
 }
 
+// getClientIP returns the address a request is attributed to, as a string.
 func (sm *SecurityMiddleware) getClientIP(r *http.Request) string {
-	// Only trust proxy headers when explicitly configured.
-	// X-Forwarded-For and X-Real-IP are trivially spoofable by clients
-	// in direct-exposure deployments.
-	if sm.trustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			ips := strings.Split(xff, ",")
-			if len(ips) > 0 {
-				return strings.TrimSpace(ips[0])
-			}
-		}
-		if xri := r.Header.Get("X-Real-IP"); xri != "" {
-			return xri
-		}
+	if clientAddr, ok := sm.trustedProxies.clientAddr(r); ok {
+		return clientAddr.String()
 	}
-
-	// Use direct connection IP
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return ip
+	return r.RemoteAddr
 }
 
 func (sm *SecurityMiddleware) isSuspiciousRequest(r *http.Request) bool {
