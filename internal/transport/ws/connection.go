@@ -38,6 +38,14 @@ const (
 	gossipQueueSize = 64
 )
 
+// MaxFrameBytes caps the size of one inbound WebSocket message, counted
+// across all of its fragments. Every Connection, substrate side and
+// transient side, enforces it. gorilla checks it against each frame header
+// before reading the payload, so a peer that announces a larger frame is
+// disconnected (close code 1009) without the frame being buffered (#154).
+// The node's HTTP plane uses the same value as its request body cap.
+const MaxFrameBytes int64 = 10 * 1024 * 1024
+
 // Connection wraps a *websocket.Conn with the AttachmentMessage envelope,
 // optional HMAC signing/verification, and a ping/pong heartbeat. A single
 // internal goroutine reads frames and dispatches handlers; writes are
@@ -111,6 +119,7 @@ func newUnstartedConnection(ws *websocket.Conn, clusterSecret string) *Connectio
 		done:            make(chan struct{}),
 		gossipQueue:     make(chan *gossip.Message, gossipQueueSize),
 	}
+	ws.SetReadLimit(MaxFrameBytes)
 	ws.SetPongHandler(func(string) error {
 		c.missedPongs.Store(0)
 		return nil
@@ -446,6 +455,11 @@ func (c *Connection) readLoop() {
 			if errors.As(err, &closeErr) {
 				closeCode = closeErr.Code
 				closeReason = closeErr.Text
+			} else if errors.Is(err, websocket.ErrReadLimit) {
+				// gorilla has already sent the peer a 1009 close frame.
+				closeCode = websocket.CloseMessageTooBig
+				closeReason = "frame exceeds read limit"
+				logging.Warn("WebSocket peer sent a frame over %d bytes, disconnecting", MaxFrameBytes)
 			} else if errors.Is(err, net.ErrClosed) {
 				// local Close() already recorded the intent
 			}

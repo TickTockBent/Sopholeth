@@ -237,7 +237,9 @@ writes: a substrate sends each `PUT` it accepts down to the children in its own
 enclave, except the child named in the `PUT`'s `from`. Each child has a
 bounded send queue, so a slow child never delays the write or its siblings; a
 child that falls too far behind is disconnected and reattaches, and misses the
-writes it was dropped for.
+writes it was dropped for. Both ends refuse an inbound WebSocket message over
+10 MiB, the HTTP body cap, before reading its payload, and close the
+connection with code 1009 (#154).
 Replication does not travel up the attachment. A transient's own writes and
 every ACK go over HTTP gossip, so a transient that its peers cannot reach
 over HTTP receives no ACKs, and a write of its own that needs more than the
