@@ -82,6 +82,13 @@
 
 ### Replication
 
+- Cap inbound WebSocket messages at 10 MiB on every connection, substrate
+  and transient side (#154). Nothing bounded them before, so one peer could
+  send a single huge frame and the node buffered all of it before any
+  handler ran. The cap is checked against each frame header, counted across
+  fragments, so an oversize message is refused before its payload is read;
+  the sender is disconnected with close code 1009. It is the same value as
+  the HTTP request body cap, and both now come from one constant.
 - Stop answering peers inline on the gossip handler (CLO-718). A `PING`'s
   `PONG` and the `SYNC` announcements that answer a `SYNC_REQUEST` are now
   queued on the bounded send dispatcher, like PUTs and ACKs. Before, a

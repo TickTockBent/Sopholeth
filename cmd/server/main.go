@@ -307,7 +307,9 @@ func main() {
 			GlobalRate:     globalRateLimit,
 			GlobalBurst:    globalRateLimit * 2,
 		},
-		MaxRequestSize: 10 * 1024 * 1024,
+		// One bound for both planes: an HTTP request body and a WebSocket
+		// frame are capped at the same size (#154).
+		MaxRequestSize: ws.MaxFrameBytes,
 		TrustedProxies: trustedProxies,
 	})
 	server.securityMW = securityMW
