@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -273,10 +275,30 @@ func streamEntries(event map[string]any) []map[string]any {
 	return entries
 }
 
-// postToNode posts body to path on the node's listener, as a peer does.
+// postToNode posts body to path on the node's listener, as a peer does: it
+// signs the body when the node has a cluster secret.
 func postToNode(t *testing.T, node *routerNode, path string, body []byte) (int, http.Header, string) {
 	t.Helper()
-	response, err := http.Post(node.httpServer.URL+path, "application/json", bytes.NewReader(body))
+	signature := ""
+	if clusterSecret := node.clusterNode.ClusterSecret(); clusterSecret != "" {
+		signature = gossip.SignBody(clusterSecret, body)
+	}
+	return postToNodeWithSignature(t, node, path, body, signature)
+}
+
+// postToNodeWithSignature posts body with the signature header as given;
+// an empty signature sends no header.
+func postToNodeWithSignature(t *testing.T, node *routerNode, path string, body []byte, signature string) (int, http.Header, string) {
+	t.Helper()
+	request, err := http.NewRequest(http.MethodPost, node.httpServer.URL+path, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	if signature != "" {
+		request.Header.Set(gossip.SignatureHeader, signature)
+	}
+	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		t.Fatalf("POST %s: %v", path, err)
 	}
@@ -352,7 +374,64 @@ func mcpToolCall(t *testing.T, requestID int, toolName string, arguments map[str
 	return string(line)
 }
 
+// dialSigningChild opens a WebSocket connection to /v1/ws on the node at
+// hostPort that signs its frames with frameSecret, or not at all when it is
+// empty.
+func dialSigningChild(t *testing.T, hostPort, frameSecret string) *ws.Connection {
+	t.Helper()
+	host, portText, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := ws.ConnectToSubstrate(context.Background(), host, port, frameSecret, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial /v1/ws: %v", err)
+	}
+	t.Cleanup(func() { child.Close(1000, "") })
+	return child
+}
+
+// attachSigningChild attaches a child to the node at hostPort the way
+// attachRawChild does, on a connection that signs with clusterSecret.
+func attachSigningChild(t *testing.T, hostPort, clusterSecret, nodeID string) *ws.Connection {
+	t.Helper()
+	child := dialSigningChild(t, hostPort, clusterSecret)
+	welcomed := make(chan struct{}, 1)
+	child.AddAttachmentHandler(func(message *ws.AttachmentMessage) {
+		if message.Type == ws.AttachmentTypeWelcome {
+			select {
+			case welcomed <- struct{}{}:
+			default:
+			}
+		}
+	})
+	if err := child.SendAttachment(ws.AttachmentTypeHello, ws.HelloPayload{
+		NodeID: nodeID, Enclave: "default", Capabilities: ws.Capabilities{Inbound: "false"},
+	}); err != nil {
+		t.Fatalf("send hello: %v", err)
+	}
+	select {
+	case <-welcomed:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no welcome for %s", nodeID)
+	}
+	return child
+}
+
+// TestStoredValuesNeverReachLogsMetricsOrErrorText runs the canary twice:
+// with open gossip, and with NODE_CLUSTER_SECRET set, where every peer
+// request and WebSocket frame is signed and the node also has messages to
+// refuse for a missing or wrong signature.
 func TestStoredValuesNeverReachLogsMetricsOrErrorText(t *testing.T) {
+	t.Run("open gossip", func(t *testing.T) { runOpacityCanary(t, "") })
+	t.Run("signed gossip", func(t *testing.T) { runOpacityCanary(t, "canary-cluster-secret") })
+}
+
+func runOpacityCanary(t *testing.T, clusterSecret string) {
 	capturedLogs := captureDebugLogs(t)
 	sinks := &canarySinks{}
 	var canaries []canaryValue
@@ -376,16 +455,15 @@ func TestStoredValuesNeverReachLogsMetricsOrErrorText(t *testing.T) {
 	limits.MaxValueBytes = 8 * 1024
 	const canaryBytes = 300
 
-	writer := newRouterNode(t, "canary-writer", routerNodeOptions{limits: limits})
-	replica := newRouterNode(t, "canary-replica", routerNodeOptions{limits: limits, seeds: []string{writer.hostPort}})
+	writer := newRouterNode(t, "canary-writer", routerNodeOptions{limits: limits, clusterSecret: clusterSecret})
+	replica := newRouterNode(t, "canary-replica", routerNodeOptions{limits: limits, clusterSecret: clusterSecret, seeds: []string{writer.hostPort}})
 	writer.waitForPeerCount(t, 1)
 	replica.waitForPeerCount(t, 1)
 	// The WebSocket path: a child attached to the writer hands each PUT it
 	// is sent to its own node, as a transient's parent dispatch does. That
 	// node has no peers, so the pipe is the only way a value reaches it.
-	webSocketReplica := newRouterNode(t, "canary-websocket-replica", routerNodeOptions{limits: limits, replicationFactor: 1})
-	child := attachRawChild(t, writer.httpServer, "canary-child", "default")
-	t.Cleanup(func() { child.Close(1000, "") })
+	webSocketReplica := newRouterNode(t, "canary-websocket-replica", routerNodeOptions{limits: limits, clusterSecret: clusterSecret, replicationFactor: 1})
+	child := attachSigningChild(t, writer.hostPort, clusterSecret, "canary-child")
 	child.OnMessage(func(message *gossip.Message) {
 		if message.Type != gossip.MessageTypePut {
 			return
@@ -507,7 +585,7 @@ func TestStoredValuesNeverReachLogsMetricsOrErrorText(t *testing.T) {
 
 	// Room for the 256-byte entry overhead and a short key, not for a
 	// 300-byte value.
-	fullNode := newRouterNode(t, "canary-full-node", routerNodeOptions{limits: limits, replicationFactor: 1, maxStorageBytes: 400})
+	fullNode := newRouterNode(t, "canary-full-node", routerNodeOptions{limits: limits, clusterSecret: clusterSecret, replicationFactor: 1, maxStorageBytes: 400})
 	storeFullPut := newCanary("HTTP PUT /v1/data on a full store (507)", canaryBytes)
 	status, header, body = fullNode.putWithResponse(t, "canary-store-full", storeFullPut.value)
 	sinks.recordResponse("the PUT response from a full store (507)", status, header, body)
@@ -521,7 +599,7 @@ func TestStoredValuesNeverReachLogsMetricsOrErrorText(t *testing.T) {
 
 	// --- Pending quorum: the only peer never answers ---
 
-	pendingNode := newRouterNode(t, "canary-pending-node", routerNodeOptions{limits: limits, writeTimeout: 300 * time.Millisecond})
+	pendingNode := newRouterNode(t, "canary-pending-node", routerNodeOptions{limits: limits, clusterSecret: clusterSecret, writeTimeout: 300 * time.Millisecond})
 	unreachablePeer, _ := json.Marshal(gossip.BootstrapRequest{
 		NodeID: "canary-unreachable-peer", Address: "127.0.0.1", HTTPPort: freeTCPPort(t), Enclave: "default",
 	})
@@ -580,6 +658,69 @@ func TestStoredValuesNeverReachLogsMetricsOrErrorText(t *testing.T) {
 	for _, refusedKey := range []string{"canary-child-put", "canary-child-malformed", "canary-child-not-base64", "canary-child-unknown-envelope", "canary-child-unknown-type"} {
 		if _, found := writer.clusterNode.Get(refusedKey); found {
 			t.Errorf("the substrate stored %q from a child's frame; a child sends no writes up the pipe", refusedKey)
+		}
+	}
+
+	// --- Signed gossip only: messages that fail authentication ---
+
+	if clusterSecret != "" {
+		unsignedPut := newCanary("HTTP gossip PUT without a signature (403)", canaryBytes)
+		wronglySignedPut := newCanary("HTTP gossip PUT signed with another secret (403)", canaryBytes)
+		for _, unauthenticated := range []struct {
+			sinkName   string
+			key        string
+			canary     canaryValue
+			signWith   string
+			wantStatus int
+		}{
+			{"the gossip response to an unsigned PUT (403)", "canary-gossip-unsigned", unsignedPut, "", http.StatusForbidden},
+			{"the gossip response to a wrongly signed PUT (403)", "canary-gossip-wrongly-signed", wronglySignedPut, "another-secret", http.StatusForbidden},
+		} {
+			messageBody, err := json.Marshal(gossip.SimpleMessage{
+				Type: "PUT", From: "canary-stranger", Key: unauthenticated.key, Data: unauthenticated.canary.value, TTL: 600, MessageID: unauthenticated.key + "-message",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			signature := ""
+			if unauthenticated.signWith != "" {
+				signature = gossip.SignBody(unauthenticated.signWith, messageBody)
+			}
+			status, header, body := postToNodeWithSignature(t, replica, "/v1/gossip/message", messageBody, signature)
+			sinks.recordResponse(unauthenticated.sinkName, status, header, body)
+			if status != unauthenticated.wantStatus {
+				t.Fatalf("%s: status %d (%s), want %d", unauthenticated.sinkName, status, body, unauthenticated.wantStatus)
+			}
+		}
+
+		// The same over WebSocket. The substrate drops a frame it cannot
+		// verify and says so in its log; the wait below is for that line,
+		// so the frame has been handled before the log is checked.
+		unsignedFrame := newCanary("WebSocket PUT frame without a signature (dropped)", canaryBytes)
+		wronglySignedFrame := newCanary("WebSocket PUT frame signed with another secret (dropped)", canaryBytes)
+		for _, unauthenticated := range []struct {
+			key         string
+			canary      canaryValue
+			frameSecret string
+			refusalLine string
+		}{
+			{"canary-frame-unsigned", unsignedFrame, "", "WebSocket message missing signature"},
+			{"canary-frame-wrongly-signed", wronglySignedFrame, "another-secret", "WebSocket message signature invalid"},
+		} {
+			stranger := dialSigningChild(t, writer.hostPort, unauthenticated.frameSecret)
+			if err := stranger.SendGossip(&gossip.Message{
+				Type: gossip.MessageTypePut, From: "canary-stranger", Key: unauthenticated.key, Data: unauthenticated.canary.value, TTL: 600,
+				Timestamp: time.Now(), MessageID: unauthenticated.key + "-message",
+			}); err != nil {
+				t.Fatalf("send %s: %v", unauthenticated.canary.writePath, err)
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for !strings.Contains(capturedLogs.String(), unauthenticated.refusalLine) {
+				if time.Now().After(deadline) {
+					t.Fatalf("the substrate never logged %q for %s", unauthenticated.refusalLine, unauthenticated.canary.writePath)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
 		}
 	}
 
@@ -673,7 +814,8 @@ func TestStoredValuesNeverReachLogsMetricsOrErrorText(t *testing.T) {
 			"canary-http-over-cap", "canary-gossip-over-cap", "canary-gossip-no-message-id", "canary-gossip-long-message-id",
 			"canary-gossip-unknown-type", "canary-gossip-wrong-recipient", "canary-gossip-ack", "canary-gossip-truncated",
 			"canary-gossip-not-base64", "canary-gossip-wrong-type", "canary-store-full", "canary-store-full-gossip", "canary-mcp-over-cap",
-			"canary-mcp-data-not-string",
+			"canary-mcp-data-not-string", "canary-gossip-unsigned", "canary-gossip-wrongly-signed", "canary-frame-unsigned",
+			"canary-frame-wrongly-signed",
 		} {
 			if _, found := node.clusterNode.Get(refusedKey); found {
 				t.Errorf("%s stored %q, a write that was refused", nodeName, refusedKey)
