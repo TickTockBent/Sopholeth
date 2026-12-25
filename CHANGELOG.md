@@ -257,6 +257,11 @@
   cluster were never stopped. `main` now waits for the whole shutdown
   sequence before logging "Shutdown complete." and exiting. A second signal
   exits at once. MCP mode already waited.
+- Tell seeds from peers in the startup log (#177). The line
+  `Node online. Peers: 3.` printed the number of configured bootstrap seeds,
+  so a node that reached none of them still reported three peers. It now
+  reads `Node online. Seeds: 3, peers: 0. Network: private`, with the peer
+  count taken from the peer table after bootstrap.
 - Report an unknown `NODE_LOG_LEVEL` (#177). A value that is not `debug`,
   `info`, `warn` or `error` (for example `warning`) was ignored without a
   word and the node logged at its default. It still keeps the default, and

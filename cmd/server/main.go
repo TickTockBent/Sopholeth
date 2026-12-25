@@ -357,8 +357,10 @@ func main() {
 	})
 	server.securityMW = securityMW
 
-	peerCount := len(bootstrapNodes)
-	logging.Info("Node online. Peers: %d. Network: %s", peerCount, network)
+	// Seeds are the addresses the node was given to bootstrap from; peers
+	// are the nodes bootstrap put in its peer table. A node whose seeds are
+	// all unreachable has seeds and no peers.
+	logging.Info("Node online. Seeds: %d, peers: %d. Network: %s", len(bootstrapNodes), len(clusterNode.Topology()), network)
 	logging.Info("  Node ID: %s", nodeID)
 	logging.Info("  HTTP: :%d  Gossip: :%d  Enclave: %s", httpPort, gossipPort, clusterNode.Enclave())
 	logging.Info("  Replication: %d  TTL range: %d-%ds  Write timeout: %ds", replicationFactor, minTTL, maxTTL, writeTimeout)
