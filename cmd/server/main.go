@@ -27,6 +27,7 @@ import (
 
 	"net"
 
+	"sopholeth/internal/buildinfo"
 	"sopholeth/internal/cluster"
 	"sopholeth/internal/discovery"
 	"sopholeth/internal/endpoint"
@@ -628,6 +629,7 @@ func (s *HTTPServer) statusHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"status":     "healthy",
+		"version":    buildinfo.Version(),
 		"node_id":    s.nodeID,
 		"network":    s.network,
 		"enclave":    s.clusterNode.Enclave(),

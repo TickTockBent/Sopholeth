@@ -89,6 +89,9 @@ jobs:
         context: .
         file: ./Dockerfile
         push: false
+        # The build context has no .git; the node reports this as its version.
+        build-args: |
+          VERSION=${{ github.sha }}
         cache-from: type=gha
         cache-to: type=gha,mode=max
 
@@ -193,6 +196,10 @@ jobs:
         context: .
         file: ./Dockerfile
         push: true
+        # The build context has no .git; the node reports this as its version:
+        # the tag for a release, the commit for an :edge build.
+        build-args: |
+          VERSION=${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
         tags: ${{ steps.meta.outputs.tags }}
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha

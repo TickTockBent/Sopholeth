@@ -706,6 +706,12 @@
   and node image builds to their source and build inputs, while retaining
   Docker release/manual builds. Cancel superseded PR runs and test the
   deployment filters in a separate fast workflow.
+- Pass the version into Docker image builds and report it in `/v1/status`
+  (CLO-850). The build context has no `.git`, so an image reported `devel`.
+  Published images now get the release tag, or the commit for an `:edge`
+  build; `make docker-build` and the root build step in
+  `docs/public-network-bringup.md` pass the commit. `GET /v1/status` gains a
+  `version` field, so what a node runs can be read without shelling in.
 
 ### Documentation and identity
 
