@@ -88,9 +88,18 @@ local store, because the timeout expired or the client left, is reported as
 `202` / `pending`.
 
 These size caps are node settings, not protocol constants. Keep a network's
-limits aligned so peers can accept each other's writes. When raising them,
-also raise the ingress body limits: gossip carries base64 values and needs
-about 1.4 times the value limit plus room for keys and JSON metadata.
+limits aligned so peers can accept each other's writes.
+
+The body limit on `/v1/gossip/message` follows these caps, with no setting of
+its own: four thirds of the value limit (values travel as base64), six times
+the key limit for a JSON-escaped key, six times the key limit plus 64 bytes
+for a JSON-escaped message ID, and 8 KiB for everything else in the message.
+That is 157,400 bytes with the defaults. A longer body is answered `413`
+without being parsed and counted in `http_oversized_requests_total`.
+`/v1/bootstrap` bodies are limited to 8 KiB the same way. When raising the
+caps, also raise the body limit of any proxy in front of the node to at least
+the gossip figure.
+
 The node also retains a 10 MiB envelope ceiling on HTTP request bodies and on
 inbound WebSocket messages (#154); raising value caps into that range needs
 additional transport work (#214).

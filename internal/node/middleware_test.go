@@ -1,11 +1,16 @@
 package node
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	dto "github.com/prometheus/client_model/go"
 )
 
 // newTestMiddleware creates a SecurityMiddleware for testing.
@@ -464,5 +469,63 @@ func TestClientEndpointsStillRateLimited(t *testing.T) {
 	wrapped.ServeHTTP(w2, req2)
 	if w2.Code != http.StatusTooManyRequests {
 		t.Fatalf("client endpoint should be rate-limited; got %d", w2.Code)
+	}
+}
+
+// TestChunkedOversizedBodyIsLimitedAndCounted covers #177: a body sent
+// without a Content-Length passed the middleware's size check, and
+// http_oversized_requests_total never counted it. The limit now applies as
+// the body is read, and a body that runs past it is counted once.
+func TestChunkedOversizedBodyIsLimitedAndCounted(t *testing.T) {
+	const maxRequestSize = 1024
+	securityMiddleware := newLimitedMiddleware(1000, 1000, maxRequestSize)
+	defer securityMiddleware.Close()
+
+	var bytesRead int
+	var readErr error
+	wrapped := securityMiddleware.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body []byte
+		body, readErr = io.ReadAll(r.Body)
+		bytesRead = len(body)
+		// A handler may read again after the first error.
+		_, _ = r.Body.Read(make([]byte, 1))
+	}))
+
+	for _, testCase := range []struct {
+		name          string
+		bodyBytes     int
+		wantOversized bool
+	}{
+		{"at the limit", maxRequestSize, false},
+		{"over the limit", 4 * maxRequestSize, true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/v1/gossip/message", strings.NewReader(strings.Repeat("x", testCase.bodyBytes)))
+			request.RemoteAddr = "10.0.0.1:1234"
+			request.ContentLength = -1
+			request.TransferEncoding = []string{"chunked"}
+			var before, after dto.Metric
+			if err := securityMiddleware.metrics.oversizedRequests.Write(&before); err != nil {
+				t.Fatal(err)
+			}
+			wrapped.ServeHTTP(httptest.NewRecorder(), request)
+			if err := securityMiddleware.metrics.oversizedRequests.Write(&after); err != nil {
+				t.Fatal(err)
+			}
+			var tooLarge *http.MaxBytesError
+			if gotOversized := errors.As(readErr, &tooLarge); gotOversized != testCase.wantOversized {
+				t.Fatalf("read error = %v, want oversized = %t", readErr, testCase.wantOversized)
+			}
+			if bytesRead > maxRequestSize {
+				t.Fatalf("handler read %d bytes past a %d-byte limit", bytesRead, maxRequestSize)
+			}
+			wantCounted := 0.0
+			if testCase.wantOversized {
+				wantCounted = 1
+			}
+			if counted := after.GetCounter().GetValue() - before.GetCounter().GetValue(); counted != wantCounted {
+				t.Fatalf("http_oversized_requests_total rose by %v, want %v", counted, wantCounted)
+			}
+		})
 	}
 }

@@ -66,6 +66,26 @@
   not forward each other's writes (up to 10 replication peers) and peers
   have similar limits; peers that share one address share one allowance. See
   [peer gossip and bootstrap](docs/configuration.md#peer-gossip-and-bootstrap).
+- Size the `/v1/gossip/message` body limit from the value and key limits
+  (#177). The path read up to the node's 10 MiB request ceiling whatever
+  `NODE_MAX_VALUE_BYTES` was, so a body a hundred times larger than any
+  message the node would store was read and parsed before the value check
+  refused it. The limit is now the size of the largest message the node's
+  limits admit: four thirds of the value limit for base64, twelve times the
+  key limit plus 384 bytes for a JSON-escaped key and message ID, and 8 KiB
+  for the rest (157,400 bytes with the defaults). `/v1/bootstrap` bodies are
+  limited to 8 KiB. There is no new setting; see
+  [storage and replication](docs/configuration.md#storage-and-replication).
+  - A longer body on either path is answered `413` before it is parsed, also
+    when it is sent without a `Content-Length`. A chunked body over the
+    10 MiB ceiling used to be answered `400 Failed to read request body`.
+  - `http_oversized_requests_total` now counts a body that runs past a limit
+    while it is read, on any route. It counted only requests that declared
+    an oversized `Content-Length`.
+  - Compatibility: a proxy in front of a node needs a body limit of at least
+    the gossip figure, as before. A peer whose own limits are higher than
+    this node's gets `413` for the messages this node would have refused
+    after parsing them.
 - Bound header, body, response and idle time and cap connections on the node
   HTTP server (#219). The server set no timeouts and accepted any number of
   connections, so a client could hold connections open indefinitely by

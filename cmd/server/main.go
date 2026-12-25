@@ -926,10 +926,37 @@ func (s *HTTPServer) verifyGossipSignature(w http.ResponseWriter, r *http.Reques
 	return true
 }
 
-func (s *HTTPServer) gossipHandler(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(r.Body)
+// readPeerBody reads a peer request body of at most maxBodyBytes. It answers
+// 413 and counts the request when the body is longer, declared or not, and
+// 400 when it cannot be read; ok is false in both cases.
+func (s *HTTPServer) readPeerBody(w http.ResponseWriter, r *http.Request, maxBodyBytes int64) (body []byte, ok bool) {
+	refuseOversized := func() {
+		s.securityMW.RecordOversizedRequest()
+		http.Error(w, fmt.Sprintf("Request body too large: limit is %d bytes", maxBodyBytes), http.StatusRequestEntityTooLarge)
+	}
+	if r.ContentLength > maxBodyBytes {
+		refuseOversized()
+		return nil, false
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			refuseOversized()
+			return nil, false
+		}
 		http.Error(w, "Failed to read request body", http.StatusBadRequest)
+		return nil, false
+	}
+	return body, true
+}
+
+func (s *HTTPServer) gossipHandler(w http.ResponseWriter, r *http.Request) {
+	// The body limit follows the value and key limits, so a body too long to
+	// hold a message this node would accept is refused before it is read in
+	// full or parsed (#177).
+	body, ok := s.readPeerBody(w, r, s.clusterNode.WriteLimits().MaxGossipBodyBytes())
+	if !ok {
 		return
 	}
 
@@ -970,9 +997,9 @@ func (s *HTTPServer) bootstrapHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		http.Error(w, "Failed to read request body", http.StatusBadRequest)
+	// A bootstrap request is one peer record and nothing else (#177).
+	body, ok := s.readPeerBody(w, r, cluster.GossipEnvelopeBytes)
+	if !ok {
 		return
 	}
 

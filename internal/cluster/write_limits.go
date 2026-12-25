@@ -22,6 +22,32 @@ type WriteLimits struct {
 	MaxTTLSeconds int
 }
 
+// GossipEnvelopeBytes is the room a gossip message body gets for everything
+// that is not its key, value or message IDs: the node IDs, the advertised
+// peer record, the numeric fields and the JSON around them.
+const GossipEnvelopeBytes = 8 * 1024
+
+// legacyMessageIDSuffixBytes is the room a message ID gets beyond the key
+// limit. Nodes before #166 built a PUT's ID from the key, a hyphen and a
+// nanosecond clock (at most 20 more bytes), and those IDs are still accepted.
+const legacyMessageIDSuffixBytes = 64
+
+// MaxMessageIDBytes is the longest message ID this node accepts.
+func (limits WriteLimits) MaxMessageIDBytes() int {
+	return limits.MaxKeyBytes + legacyMessageIDSuffixBytes
+}
+
+// MaxGossipBodyBytes is the largest /v1/gossip/message request body that can
+// hold a message these limits admit, so anything longer is refused unread.
+// The value travels as base64 (4 bytes for every 3). The key and the message
+// ID are JSON strings, where one byte can take six (\u00XX).
+func (limits WriteLimits) MaxGossipBodyBytes() int64 {
+	base64ValueBytes := 4 * ((int64(limits.MaxValueBytes) + 2) / 3)
+	escapedKeyBytes := 6 * int64(limits.MaxKeyBytes)
+	escapedMessageIDBytes := 6 * int64(limits.MaxMessageIDBytes())
+	return base64ValueBytes + escapedKeyBytes + escapedMessageIDBytes + GossipEnvelopeBytes
+}
+
 func DefaultWriteLimits() WriteLimits {
 	return WriteLimits{MaxValueBytes: 100 * 1024, MaxKeyBytes: 1024, MinTTLSeconds: MinTTLSeconds, MaxTTLSeconds: DefaultMaxTTLSeconds}
 }

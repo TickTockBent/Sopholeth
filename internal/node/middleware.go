@@ -1,6 +1,8 @@
 package node
 
 import (
+	"errors"
+	"io"
 	"net/http"
 	"net/netip"
 	"sync"
@@ -146,6 +148,15 @@ func (sm *SecurityMiddleware) Middleware(next http.Handler) http.Handler {
 			http.Error(w, "Request too large", http.StatusRequestEntityTooLarge)
 			return
 		}
+		// A body sent without a Content-Length passes the check above
+		// whatever its size, so the same limit is applied as it is read and
+		// a body that runs past it is counted like a declared one (#177).
+		if r.Body != nil && r.Body != http.NoBody {
+			r.Body = &oversizeCountingBody{
+				ReadCloser: http.MaxBytesReader(w, r.Body, sm.maxRequestSize),
+				onOversize: func() { sm.metrics.oversizedRequests.Inc() },
+			}
+		}
 
 		next.ServeHTTP(w, r)
 	})
@@ -177,6 +188,31 @@ func (sm *SecurityMiddleware) getClientIP(r *http.Request) string {
 func (sm *SecurityMiddleware) ClientKey(r *http.Request) netip.Prefix {
 	clientAddr, _ := sm.trustedProxies.clientAddr(r)
 	return rateLimitKey(clientAddr)
+}
+
+// oversizeCountingBody reports, once, a body that ran past the limit of the
+// http.MaxBytesReader it wraps.
+type oversizeCountingBody struct {
+	io.ReadCloser
+	onOversize func()
+	counted    bool
+}
+
+func (body *oversizeCountingBody) Read(buffer []byte) (int, error) {
+	bytesRead, err := body.ReadCloser.Read(buffer)
+	var tooLarge *http.MaxBytesError
+	if err != nil && !body.counted && errors.As(err, &tooLarge) {
+		body.counted = true
+		body.onOversize()
+	}
+	return bytesRead, err
+}
+
+// RecordOversizedRequest counts a request that a handler refused because its
+// body exceeded a limit tighter than MaxRequestSize, such as the gossip
+// message limit.
+func (sm *SecurityMiddleware) RecordOversizedRequest() {
+	sm.metrics.oversizedRequests.Inc()
 }
 
 // MaxRequestSize returns the configured maximum request body size in bytes.
