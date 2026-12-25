@@ -212,7 +212,8 @@ MCP TTL defaults to 1800 seconds and whole-number values are clamped to local
 bounds. Unlike HTTP, an explicit nonpositive integer is clamped to the
 minimum. A `ttl_seconds` that is not a number, or that has a fractional part
 (`600.7`; `600.0` is fine), returns a tool error, and so does a `key` that is
-not a string. An absent or empty `key` gets a generated one.
+not a string. An absent or empty `key` gets a generated one. A `null` `key` or
+`ttl_seconds` counts as not given.
 
 The store response's expiry is an estimate produced after the write completes.
 Use retrieve or exists for metadata from the actual stored entry.

@@ -26,79 +26,27 @@ func newLimitedMiddleware(rate, burst int, maxRequestSize int64) *SecurityMiddle
 	return NewSecurityMiddleware(SecurityConfig{RateLimit: testLimiterConfig(rate, burst), MaxRequestSize: maxRequestSize})
 }
 
-// isSuspicious is a test helper that creates a request with the given user-agent and URL
-// and checks if isSuspiciousRequest flags it.
-func isSuspicious(t *testing.T, sm *SecurityMiddleware, userAgent string, url string) bool {
-	t.Helper()
-	req := httptest.NewRequest("GET", url, nil)
-	if userAgent != "" {
-		req.Header.Set("User-Agent", userAgent)
-	}
-	return sm.isSuspiciousRequest(req)
-}
-
-func TestBlocksKnownScanners(t *testing.T) {
+// TestUserAgentDoesNotDecideAccess checks that no request is refused for its
+// User-Agent. The node used to answer 403 to a short list of scanner names;
+// a client chooses its own User-Agent, so the list stopped nothing.
+func TestUserAgentDoesNotDecideAccess(t *testing.T) {
 	sm := newTestMiddleware()
 	defer sm.Close()
 
-	scanners := []string{
-		"sqlmap/1.5",
-		"Nikto/2.1.6",
-		"Nmap Scripting Engine",
-		"masscan/1.3",
-		"gobuster/3.1",
-		"DirBuster-1.0-RC1",
-	}
-
-	for _, ua := range scanners {
-		if !isSuspicious(t, sm, ua, "/v1/data/test") {
-			t.Errorf("scanner UA %q should be blocked", ua)
-		}
-	}
-}
-
-func TestAllowsLegitimateClients(t *testing.T) {
-	sm := newTestMiddleware()
-	defer sm.Close()
-
-	legitimateUAs := []string{
-		"python-requests/2.28.0",
-		"curl/7.88.1",
-		"Go-http-client/1.1",
-		"node-fetch/1.0",
-		"",                // empty UA
-		"MyCustomAgent/1", // arbitrary
-	}
-
-	for _, ua := range legitimateUAs {
-		if isSuspicious(t, sm, ua, "/v1/data/test") {
-			t.Errorf("legitimate UA %q should not be blocked", ua)
-		}
-	}
-}
-
-func TestAllowsKeysWithSQLWords(t *testing.T) {
-	sm := newTestMiddleware()
-	defer sm.Close()
-
-	// These keys contain words that the old URL pattern matcher would have blocked
-	legitimateURLs := []string{
-		"/v1/data/user_selection",
-		"/v1/data/drop_zone",
-		"/v1/data/script_output",
-		"/v1/data/alert_config",
-		"/v1/data/exec_result",
-		"/v1/data/delete_queue",
-		"/v1/data/union_type",
-		"/v1/data/insert_point",
-		"/v1/data/select_all",
-		"/v1/data/my../path",
-		"/v1/data/etc/passwd",
-	}
-
-	for _, url := range legitimateURLs {
-		if isSuspicious(t, sm, "curl/7.88.1", url) {
-			t.Errorf("URL %q should not be blocked — keys are opaque", url)
+	wrapped := sm.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for _, userAgent := range []string{"sqlmap/1.5", "Nikto/2.1.6", "Nmap Scripting Engine", "masscan/1.3", "gobuster/3.1", "DirBuster-1.0-RC1", "curl/7.88.1", ""} {
+		for _, path := range []string{"/v1/data/select_all", "/v1/gossip/message", "/v1/bootstrap"} {
+			request := httptest.NewRequest(http.MethodGet, path, nil)
+			if userAgent != "" {
+				request.Header.Set("User-Agent", userAgent)
+			}
+			recorder := httptest.NewRecorder()
+			wrapped.ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusOK {
+				t.Errorf("User-Agent %q on %s: status %d, want 200", userAgent, path, recorder.Code)
+			}
 		}
 	}
 }
@@ -113,7 +61,11 @@ func TestSecurityHeaders(t *testing.T) {
 	expected := map[string]string{
 		"X-Content-Type-Options": "nosniff",
 		"X-Frame-Options":        "DENY",
-		"X-XSS-Protection":       "1; mode=block",
+	}
+	// X-XSS-Protection is no longer sent: browsers have removed the filter
+	// it controlled, and the Content-Security-Policy header does that job.
+	if value := rec.Header().Get("X-XSS-Protection"); value != "" {
+		t.Errorf("X-XSS-Protection = %q, want it absent", value)
 	}
 
 	for header, want := range expected {
@@ -179,8 +131,8 @@ func TestPeerEndpointsBypassRateLimit(t *testing.T) {
 
 // TestPeerEndpointsSizeCheckStillApplies guards against a refactor that
 // accidentally widens the bypass to other security checks. The fix
-// should exempt peer endpoints from rate-limiting only — body-size,
-// scanner detection, and security headers must continue to fire (#86).
+// should exempt peer endpoints from rate-limiting only — the body-size check
+// and the security headers must continue to fire (#86).
 func TestPeerEndpointsSizeCheckStillApplies(t *testing.T) {
 	sm := newLimitedMiddleware(1000, 1000, 1024 /* 1 KiB */)
 	defer sm.Close()
@@ -198,30 +150,6 @@ func TestPeerEndpointsSizeCheckStillApplies(t *testing.T) {
 		wrapped.ServeHTTP(w, req)
 		if w.Code != http.StatusRequestEntityTooLarge {
 			t.Fatalf("%s: expected 413 for oversized body, got %d", path, w.Code)
-		}
-	}
-}
-
-// TestPeerEndpointsScannerCheckStillApplies — same shape as the size
-// check guard. Scanner detection on peer endpoints catches a malicious
-// peer (or compromised secret) using a known scanner UA.
-func TestPeerEndpointsScannerCheckStillApplies(t *testing.T) {
-	sm := newLimitedMiddleware(1000, 1000, 1024*1024)
-	defer sm.Close()
-
-	noopHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	})
-	wrapped := sm.Middleware(noopHandler)
-
-	for _, path := range []string{"/v1/gossip/message", "/v1/bootstrap"} {
-		req := httptest.NewRequest("POST", path, nil)
-		req.RemoteAddr = "10.0.0.1:1234"
-		req.Header.Set("User-Agent", "sqlmap/1.5")
-		w := httptest.NewRecorder()
-		wrapped.ServeHTTP(w, req)
-		if w.Code != http.StatusForbidden {
-			t.Fatalf("%s: expected 403 for scanner UA, got %d", path, w.Code)
 		}
 	}
 }

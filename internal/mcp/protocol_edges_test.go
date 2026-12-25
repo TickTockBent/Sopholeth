@@ -159,7 +159,7 @@ func TestStoreRefusesKeyThatIsNotAString(t *testing.T) {
 	s := openStream(t)
 	defer s.close()
 
-	for _, keyJSON := range []string{`42`, `true`, `null`, `["a"]`, `{"name":"a"}`} {
+	for _, keyJSON := range []string{`42`, `true`, `["a"]`, `{"name":"a"}`} {
 		response := s.call("tools/call", `{"name":"store","arguments":{"data":"value","key":`+keyJSON+`}}`)
 		if message := toolErrorText(t, response); !strings.HasPrefix(message, "key: ") {
 			t.Errorf("key %s: error = %q, want one that names key", keyJSON, message)
@@ -169,8 +169,8 @@ func TestStoreRefusesKeyThatIsNotAString(t *testing.T) {
 		t.Errorf("refused calls stored %v", storedKeys)
 	}
 
-	// No key, and an empty key, still get a generated one.
-	for _, arguments := range []string{`{"data":"value"}`, `{"data":"value","key":""}`} {
+	// No key, a null key, and an empty key get a generated one.
+	for _, arguments := range []string{`{"data":"value"}`, `{"data":"value","key":null}`, `{"data":"value","key":""}`} {
 		stored := toolContent(t, s.call("tools/call", `{"name":"store","arguments":`+arguments+`}`))
 		if generatedKey, _ := stored["key"].(string); len(generatedKey) < 30 {
 			t.Errorf("%s: key = %q, want a generated key", arguments, generatedKey)
@@ -234,5 +234,18 @@ func TestToInt(t *testing.T) {
 		if (err != nil) != testCase.wantErr || got != testCase.want {
 			t.Errorf("toInt(%#v) = %d, %v; want %d, error %t", testCase.value, got, err, testCase.want, testCase.wantErr)
 		}
+	}
+}
+
+// A null ttl_seconds counts as not given and gets the default lifetime, the
+// same as leaving the argument out.
+func TestStoreTreatsNullTTLAsNotGiven(t *testing.T) {
+	s := openStream(t)
+	defer s.close()
+
+	withoutTTL := toolContent(t, s.call("tools/call", `{"name":"store","arguments":{"data":"value","key":"without-ttl"}}`))
+	withNullTTL := toolContent(t, s.call("tools/call", `{"name":"store","arguments":{"data":"value","key":"null-ttl","ttl_seconds":null}}`))
+	if withNullTTL["ttl_seconds"] != withoutTTL["ttl_seconds"] {
+		t.Errorf("ttl_seconds with null = %v, want the default %v", withNullTTL["ttl_seconds"], withoutTTL["ttl_seconds"])
 	}
 }

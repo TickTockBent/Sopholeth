@@ -608,7 +608,9 @@ func (s *Server) toolStore(ctx context.Context, args map[string]interface{}) (an
 	}
 
 	ttl := defaultStoreTTLSeconds
-	if v, present := args["ttl_seconds"]; present {
+	// A null optional argument counts as not given: some clients send null
+	// for the arguments they leave out.
+	if v, present := args["ttl_seconds"]; present && v != nil {
 		n, err := toInt(v)
 		if err != nil {
 			return nil, fmt.Errorf("ttl_seconds: %w", err)
@@ -622,11 +624,11 @@ func (s *Server) toolStore(ctx context.Context, args map[string]interface{}) (an
 		ttl = s.maxTTL
 	}
 
-	// An absent key, or an empty one, asks for a generated key. A key of any
-	// other JSON type is refused: generating one instead would store the
-	// value somewhere the caller did not ask for.
+	// An absent key, a null one, or an empty one asks for a generated key. A
+	// key of any other JSON type is refused: generating one instead would
+	// store the value somewhere the caller did not ask for.
 	key := ""
-	if suppliedKey, present := args["key"]; present {
+	if suppliedKey, present := args["key"]; present && suppliedKey != nil {
 		keyString, isString := suppliedKey.(string)
 		if !isString {
 			return nil, fmt.Errorf("key: optional string argument, got %T", suppliedKey)
