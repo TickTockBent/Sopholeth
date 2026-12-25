@@ -15,6 +15,7 @@ import (
 
 	"sopholeth/internal/cluster"
 	"sopholeth/internal/gossip"
+	"sopholeth/internal/storage"
 )
 
 // Regression tests for #170: the store tool adds no deadline of its own, so
@@ -242,5 +243,23 @@ func TestStoreExpiryDoesNotIncludeTheQuorumWait(t *testing.T) {
 	if difference := reportedExpiry.Sub(actualExpiry).Abs(); difference > time.Second {
 		t.Fatalf("store reported expires_at %s, the stored entry expires at %s: %v apart after a %v quorum wait",
 			reportedExpiryText, actualExpiryText, difference, writeTimeout)
+	}
+}
+
+// TestStoreAfterNodeStopIsAToolError pins what store answers when the write
+// reaches a node whose store is closed (#177): a tool error that says so,
+// not a result, and nothing stored. Over HTTP the same error is a 503.
+func TestStoreAfterNodeStopIsAToolError(t *testing.T) {
+	clusterNode, server, _, _, _, _ := newTestServer(t)
+	if err := clusterNode.Stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+
+	result, err := server.toolStore(context.Background(), map[string]any{"key": "late-write", "data": "value", "ttl_seconds": 600})
+	if err == nil || !strings.Contains(err.Error(), storage.ErrStoreClosed.Error()) {
+		t.Fatalf("store on a stopped node returned result %v and error %v, want an error naming the closed store", result, err)
+	}
+	if _, exists := clusterNode.Get("late-write"); exists {
+		t.Fatal("a stopped node stored the write")
 	}
 }
