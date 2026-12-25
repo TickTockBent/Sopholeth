@@ -3,6 +3,7 @@ package storage
 import (
 	"fmt"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -66,5 +67,78 @@ func BenchmarkSweepExpired(b *testing.B) {
 		b.StartTimer()
 		store.sweepExpired(DefaultSweepBatch)
 		store.Close()
+	}
+}
+
+// BenchmarkPutDuringKeyListing measures a write while another goroutine lists
+// the whole keyspace over and over (#220, #280). "paged" lists the way
+// GET /v1/keys without a limit and MCP list_keys do: in pages of
+// MaxScanPageLimit, with the read lock free between pages, so a write waits
+// for at most one page. "single-lock-hold" lists with one unbounded ScanPage
+// call, so a write waits for what is left of a whole walk. The gap between
+// the two grows with the keyspace.
+func BenchmarkPutDuringKeyListing(b *testing.B) {
+	const storedKeys = 100000
+	listings := []struct {
+		name           string
+		listEverything func(store *MemoryStore) int
+	}{
+		{name: "paged", listEverything: func(store *MemoryStore) int {
+			listed, cursor := 0, ""
+			for {
+				page := store.ScanPage("", cursor, MaxScanPageLimit)
+				listed += len(page)
+				if len(page) < MaxScanPageLimit {
+					return listed
+				}
+				cursor = page[len(page)-1]
+			}
+		}},
+		{name: "single-lock-hold", listEverything: func(store *MemoryStore) int {
+			return len(store.ScanPage("", "", 0))
+		}},
+	}
+	for _, listing := range listings {
+		b.Run("listing="+listing.name, func(b *testing.B) {
+			store := newTestStore(0)
+			defer store.Close()
+			for index := 0; index < storedKeys; index++ {
+				if err := store.Put(strconv.Itoa(index), []byte("v"), time.Hour); err != nil {
+					b.Fatal(err)
+				}
+			}
+
+			stopListing := make(chan struct{})
+			firstListingStarted := make(chan struct{})
+			var listerGroup sync.WaitGroup
+			listerGroup.Add(1)
+			go func() {
+				defer listerGroup.Done()
+				close(firstListingStarted)
+				for {
+					select {
+					case <-stopListing:
+						return
+					default:
+					}
+					if listed := listing.listEverything(store); listed != storedKeys {
+						b.Errorf("listing returned %d keys, want %d", listed, storedKeys)
+						return
+					}
+				}
+			}()
+			<-firstListingStarted
+
+			b.ResetTimer()
+			// Overwrites, so the keyspace stays the same size for the lister.
+			for i := 0; i < b.N; i++ {
+				if err := store.Put(strconv.Itoa(i%storedKeys), []byte("w"), time.Hour); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			close(stopListing)
+			listerGroup.Wait()
+		})
 	}
 }
