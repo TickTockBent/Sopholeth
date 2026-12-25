@@ -439,12 +439,12 @@ func TestFanoutSize(t *testing.T) {
 	}{
 		{0, 0},
 		{1, 1},
-		{4, 2},   // √4 = 2
-		{9, 3},   // √9 = 3
-		{10, 4},  // √10 ≈ 3.16 → ceil = 4
-		{25, 5},  // √25 = 5
+		{4, 2},    // √4 = 2
+		{9, 3},    // √9 = 3
+		{10, 4},   // √10 ≈ 3.16 → ceil = 4
+		{25, 5},   // √25 = 5
 		{100, 10}, // √100 = 10
-		{50, 8},  // √50 ≈ 7.07 → ceil = 8
+		{50, 8},   // √50 ≈ 7.07 → ceil = 8
 	}
 	for _, tc := range tests {
 		got := fanoutSize(tc.peerCount)
@@ -550,11 +550,11 @@ func TestBroadcastToEnclaveFullBroadcastBelowThreshold(t *testing.T) {
 	// Add fewer peers than FanoutThreshold — all in same enclave
 	for i := 0; i < FanoutThreshold-1; i++ {
 		peer := &Node{
-			ID:      NodeID(fmt.Sprintf("peer-%d", i)),
-			Address: fmt.Sprintf("peer-%d", i),
-			Port:    9090,
+			ID:       NodeID(fmt.Sprintf("peer-%d", i)),
+			Address:  fmt.Sprintf("peer-%d", i),
+			Port:     9090,
 			HTTPPort: 8080,
-			Enclave: "default",
+			Enclave:  "default",
 		}
 		p.addPeer(peer)
 	}
@@ -587,11 +587,11 @@ func TestBroadcastToEnclaveFanoutAboveThreshold(t *testing.T) {
 	peerCount := FanoutThreshold + 5 // 15 peers
 	for i := 0; i < peerCount; i++ {
 		peer := &Node{
-			ID:      NodeID(fmt.Sprintf("peer-%d", i)),
-			Address: fmt.Sprintf("peer-%d", i),
-			Port:    9090,
+			ID:       NodeID(fmt.Sprintf("peer-%d", i)),
+			Address:  fmt.Sprintf("peer-%d", i),
+			Port:     9090,
 			HTTPPort: 8080,
-			Enclave: "default",
+			Enclave:  "default",
 		}
 		p.addPeer(peer)
 	}
@@ -627,11 +627,11 @@ func TestForwardToEnclaveSkipsBelowThreshold(t *testing.T) {
 	// Add fewer peers than threshold
 	for i := 0; i < 3; i++ {
 		peer := &Node{
-			ID:      NodeID(fmt.Sprintf("peer-%d", i)),
-			Address: fmt.Sprintf("peer-%d", i),
-			Port:    9090,
+			ID:       NodeID(fmt.Sprintf("peer-%d", i)),
+			Address:  fmt.Sprintf("peer-%d", i),
+			Port:     9090,
 			HTTPPort: 8080,
-			Enclave: "default",
+			Enclave:  "default",
 		}
 		p.addPeer(peer)
 	}
@@ -661,11 +661,11 @@ func TestForwardToEnclaveAboveThreshold(t *testing.T) {
 	peerCount := FanoutThreshold + 5
 	for i := 0; i < peerCount; i++ {
 		peer := &Node{
-			ID:      NodeID(fmt.Sprintf("peer-%d", i)),
-			Address: fmt.Sprintf("peer-%d", i),
-			Port:    9090,
+			ID:       NodeID(fmt.Sprintf("peer-%d", i)),
+			Address:  fmt.Sprintf("peer-%d", i),
+			Port:     9090,
 			HTTPPort: 8080,
-			Enclave: "default",
+			Enclave:  "default",
 		}
 		p.addPeer(peer)
 	}
