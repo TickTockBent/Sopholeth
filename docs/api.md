@@ -111,7 +111,7 @@ observation, independent of quorum confirmation.
 
 | Event | JSON fields | Meaning |
 | --- | --- | --- |
-| `snapshot` | `now`, `node`, `enclave`, `entries`, `omitted` | The newest live local entries at subscription time, newest first, within the snapshot limits. `omitted` counts live entries left out. Replaces the previous view. |
+| `snapshot` | `now`, `node`, `enclave`, `entries`, `omitted` | The newest live local entries at subscription time, newest first, within the snapshot limits. `omitted` is an upper bound on the live entries left out; see the limits below. Replaces the previous view. |
 | `put` | `now`, `node`, `entry` | An accepted write or overwrite, including replicated writes. |
 | `expire` | `node`, `key`, `revision` | Cleanup removed this revision. Advisory; clients can expire their view by local timestamps. |
 | `clock` | `now` | Node time, sent every 15 seconds to keep the connection active. |
@@ -135,7 +135,22 @@ snapshot budget. An individual event has a conservative 16 KiB budget,
 including the escaped key. When live entries exceed the snapshot limits, the
 snapshot keeps the most recent writes and reports the rest in `omitted`; it
 never fails because of store contents. An entry over the event budget is
-omitted from snapshots and its live events are not sent. A full queue drops
+omitted from snapshots and its live events are not sent.
+
+A snapshot looks at no more than the 8192 most recently written entries the
+node still holds, counting entries that have expired but are not cleaned up
+yet. This bounds the time one new subscriber can make writes wait. `omitted`
+counts every stored entry that is neither in `entries` nor seen to be expired
+among those 8192, so it never undercounts the live entries left out but can
+overcount them: entries the snapshot did not look at are counted whether or
+not they have expired. Right after many entries expire together, a snapshot
+can therefore be short or empty, with `omitted` above zero, although older
+live entries exist. Background cleanup runs every 30 seconds, and a later
+connection gets a fuller snapshot; `GET /v1/keys` lists every live key at any
+time. Writes after the snapshot are sent as events whether or not the
+snapshot showed their key.
+
+A full queue drops
 the subscriber; writes continue. Each network write has a five-second deadline. These bounds
 add memory overhead beyond the storage capacity setting.
 

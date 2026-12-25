@@ -358,6 +358,26 @@
   live for the whole read is listed. New tests count index keys visited per
   lock hold with an injected clock, and change the store between holds. No
   new setting.
+- Bound the work one new stream subscriber does under the store lock
+  (CLO-873). `Subscribe` builds its snapshot under the write lock, walking
+  entries from the newest write, and expired entries that were not swept yet
+  were skipped without counting, so one new `/v1/stream` connection could
+  hold up every write for a whole backlog of them: about 3 ms behind 100,000
+  expired entries and 13 ms behind 1,000,000. The walk now visits at most
+  8,192 entries (`storage.StreamSnapshotVisits`, twice the snapshot's entry
+  limit), expired, oversized or live, and that hold measured about 0.04 ms
+  at any backlog. The snapshot and the subscription are still taken in one
+  hold, so events follow the snapshot with none lost and none repeated. The
+  cost is in the snapshot: behind more than 8,192 expired, unswept entries it
+  can be short or empty until the sweeper catches up, and `omitted`, which
+  already counted unvisited entries when a snapshot was full, then counts
+  expired entries the walk did not reach as well as live ones. It is an upper
+  bound on the live entries left out, and `docs/api.md` now says so. The
+  event format is unchanged. New tests fix what the walk meets with an
+  injected clock and check the exact entries returned and omitted at the edge
+  of the bound, and that every later event arrives once.
+- Remove `MemoryStore.Range` and its tests. Nothing called it; it walked the
+  whole key index under one hold of the read lock.
 
 ### Replication
 

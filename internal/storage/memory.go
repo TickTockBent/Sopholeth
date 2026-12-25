@@ -390,25 +390,6 @@ func (m *MemoryStore) Close() {
 	}
 }
 
-// Range iterates over all non-expired keys in lexicographic order.
-// The callback function receives the key and remaining TTL in seconds.
-// If the callback returns false, iteration stops.
-func (m *MemoryStore) Range(fn func(key string, ttl int) bool) {
-	m.mutex.RLock()
-	defer m.mutex.RUnlock()
-
-	now := m.now()
-	m.keyIndex.walkWhile(func(key string) bool {
-		entry, exists := m.data[key]
-		if !exists || !now.Before(entry.ExpiresAt) {
-			return true // Skip expired entries
-		}
-
-		remainingTTL := int(entry.ExpiresAt.Sub(now).Seconds())
-		return fn(key, remainingTTL)
-	})
-}
-
 // ScanPage returns at most limit non-expired keys in lexicographic order,
 // starting strictly after cursor (or from the beginning when cursor is empty)
 // and restricted to keys sharing prefix. If limit <= 0, all matching keys are
