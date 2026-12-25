@@ -149,8 +149,10 @@ const (
 
 // MaxPingFailures is the number of consecutive failed health checks before
 // a peer is evicted from the peer list. With a 30-second ping interval this
-// means a peer is removed after ~90 seconds of unreachability. Evicted peers
-// rejoin automatically if they come back online and re-bootstrap.
+// means a peer is removed after ~90 seconds of unreachability. An evicted
+// peer returns when it bootstraps again, or when a neighbour that still
+// reaches it names it in the answer to a topology request (see
+// performTopologySync).
 //
 // A health check passes only when the peer answers with a PONG that names
 // the PING's MessageID (#213). A PING that was delivered but not answered by
@@ -199,11 +201,14 @@ type Protocol struct {
 	bootstrapClient   *http.Client // verified once in NewProtocol/ConfigureBootstrap
 	checkSeed         func(string, []*Node) error
 	topologyTicker    *time.Ticker
-	stopChan          chan struct{}
-	metrics           *clusterMetrics // nil in tests (skip metrics)
-	seenMessages      *seenCache      // dedup cache of recent message IDs, guarded by seenMutex
-	seenMutex         sync.Mutex
-	dispatcher        *sendDispatcher // bounded async delivery for PUT, forward and ACK
+	// Topology ticks left until the next periodic repair request (#165).
+	// Guarded by peersMutex.
+	ticksUntilTopologyRepair int
+	stopChan                 chan struct{}
+	metrics                  *clusterMetrics // nil in tests (skip metrics)
+	seenMessages             *seenCache      // dedup cache of recent message IDs, guarded by seenMutex
+	seenMutex                sync.Mutex
+	dispatcher               *sendDispatcher // bounded async delivery for PUT, forward and ACK
 
 	// Shutdown state. stopContext ends when Stop begins; every background
 	// goroutine sends under it. lifecycleMutex guards stopped and makes
@@ -249,6 +254,9 @@ func NewProtocol(localNode *Node, replicationFactor int, clusterSecret string) *
 		clusterSecret:     clusterSecret,
 		stopChan:          make(chan struct{}),
 		seenMessages:      newSeenCache(maxSeenMessages, seenMessageTTL, time.Now),
+		// A random first delay spreads the nodes of a mesh over the
+		// interval, so they do not all ask in the same tick.
+		ticksUntilTopologyRepair: 1 + rand.Intn(topologyRepairIntervalTicks),
 	}
 	protocol.stopContext, protocol.cancelStop = context.WithCancel(context.Background())
 	defaultBootstrapClient, err := newBootstrapClient(nil)
@@ -465,7 +473,11 @@ func (p *Protocol) handleMessage(msg *Message) error {
 // addressed to another ID never reaches here (handleMessage rejects it), so
 // answering proves to the pinger that this ID is the one at the address it
 // pinged. A sender missing from the peer table gets no PONG: there is no
-// route to send one on.
+// route to send one on, and a PING carries none. Instead the next topology
+// tick asks a peer for its peer list (#165). The sender lists this node, so
+// it is a peer this node evicted or never learned, and a neighbour that
+// reaches it will name it. The PING itself adds no peer, and however many
+// arrive, the node sends at most one request per tick.
 //
 // The PONG is queued on the send dispatcher, not sent inline, so answering a
 // PING never holds the inbound gossip handler on the network (CLO-718).
@@ -480,7 +492,11 @@ func (p *Protocol) handlePing(msg *Message) error {
 		NodeInfo:  p.localNode, // Include our identity and enclave membership
 	}
 
-	p.QueueToPeer(msg.From, pong)
+	if !p.QueueToPeer(msg.From, pong) && msg.From != p.localNode.ID {
+		p.peersMutex.Lock()
+		p.ticksUntilTopologyRepair = 1
+		p.peersMutex.Unlock()
+	}
 	return nil
 }
 
@@ -562,6 +578,13 @@ func (p *Protocol) handleSync(msg *Message) error {
 // if A knows B and C, but D only knows A, D will learn about B and C when
 // A responds to D's SYNC_REQUEST. These SYNC announcements never solicit replies.
 //
+// A peer whose last health check failed is left out. With periodic repair
+// requests (#165) a node that has just evicted a dead peer would otherwise
+// learn it again from a neighbour that has not evicted it yet, and pass it
+// on in turn. With rounds on schedule, every node has recorded a failure
+// for a dead peer before any node evicts it, so a dead peer is no longer
+// announced by the time anyone could re-learn it.
+//
 // The announcements are queued on the send dispatcher, so a SYNC_REQUEST
 // returns without waiting on the requester (CLO-718). They share the
 // requester's bounded queue, and any beyond its depth are dropped and counted.
@@ -574,6 +597,9 @@ func (p *Protocol) respondWithPeerList(targetID NodeID) {
 	// Snapshot the peer list while holding the lock
 	peers := make([]*Node, 0, len(p.peers))
 	for _, peer := range p.peers {
+		if p.peerFailures[peer.ID] > 0 {
+			continue
+		}
 		peers = append(peers, peer)
 	}
 	p.peersMutex.RUnlock()
@@ -954,7 +980,19 @@ func (p *Protocol) HandleMessage(msg *Message) error {
 	return p.handleMessage(msg)
 }
 
-// startTopologySync periodically exchanges peer lists to fix broken topology.
+// topologyRepairIntervalTicks is the number of 30-second topology ticks
+// between two periodic repair requests from a node that is not under-peered:
+// one request every five minutes (#165).
+//
+// The interval sets how long a pair of live nodes can stay unknown to each
+// other after they evicted each other, and what the repair costs. A request
+// goes to one peer and is answered with one SYNC per peer the responder
+// knows, so a mesh of N nodes exchanges about N*N repair messages per
+// interval against 2*N*(N-1) PINGs and PONGs per tick: about 5% more
+// messages at this interval, whatever N is.
+const topologyRepairIntervalTicks = 10
+
+// startTopologySync runs one topology tick every 30 seconds.
 // The ticker is created in Start() before this goroutine is launched.
 func (p *Protocol) startTopologySync(ctx context.Context) {
 	for {
@@ -969,19 +1007,49 @@ func (p *Protocol) startTopologySync(ctx context.Context) {
 	}
 }
 
+// performTopologySync is one topology tick. An under-peered node (fewer than
+// replicationFactor-1 peers) asks every peer for its peer list on every tick.
+//
+// Any other node asks one randomly chosen peer every
+// topologyRepairIntervalTicks ticks, and on the tick after a PING from a
+// sender it does not list (#165). Without that, a node with enough peers
+// never asked anyone: after a link fault long enough for two live nodes to
+// evict each other, neither learned the other again, because each still had
+// replicationFactor-1 other peers and nothing else announces a peer that
+// has not restarted. The neighbours that still reach both nodes name them
+// in their answers.
+//
+// The timer alone is not enough. A node that re-learns a peer which does
+// not list it back gets no PONG and evicts it again after three rounds; two
+// nodes on different phases of the interval could each re-learn and lose
+// the other indefinitely. The PING from the first to re-learn makes the
+// second ask on its next tick, so both list each other within a round.
+//
+// The answer is the existing one-way SYNC announcements, which never solicit
+// a reply, so a repair request costs one message out and at most one per
+// peer of the responder back. A re-learned peer is an ordinary new peer: it
+// receives writes made from then on and nothing earlier.
 func (p *Protocol) performTopologySync(ctx context.Context) {
-	p.peersMutex.RLock()
-	peerCount := len(p.peers)
+	p.peersMutex.Lock()
+	peers := make([]*Node, 0, len(p.peers))
+	for _, peer := range p.peers {
+		peers = append(peers, peer)
+	}
 	expectedPeers := p.replicationFactor - 1 // Don't count ourselves
-	p.peersMutex.RUnlock()
+	underPeered := len(peers) < expectedPeers
+	repairDue := false
+	if !underPeered && len(peers) > 0 {
+		p.ticksUntilTopologyRepair--
+		if p.ticksUntilTopologyRepair <= 0 {
+			repairDue = true
+			p.ticksUntilTopologyRepair = topologyRepairIntervalTicks
+		}
+	}
+	p.peersMutex.Unlock()
 
-	// Only sync if we have fewer peers than expected
-	if peerCount >= expectedPeers {
+	if !underPeered && !repairDue {
 		return
 	}
-
-	logging.Debug("[%s] Topology sync: have %d peers, expected %d - requesting peer lists",
-		p.localNode.ID, peerCount, expectedPeers)
 
 	// Send explicit requests; ordinary SYNC announcements never solicit replies.
 	msg := &Message{
@@ -992,8 +1060,23 @@ func (p *Protocol) performTopologySync(ctx context.Context) {
 		NodeInfo:  p.localNode, // Include our own node info
 	}
 
-	// Broadcast to all known peers
-	if err := p.Broadcast(ctx, msg); err != nil {
-		logging.Warn("[%s] Failed to broadcast topology sync: %v", p.localNode.ID, err)
+	if underPeered {
+		logging.Debug("[%s] Topology sync: have %d peers, expected %d - requesting peer lists",
+			p.localNode.ID, len(peers), expectedPeers)
+		if err := p.Broadcast(ctx, msg); err != nil {
+			logging.Warn("[%s] Failed to broadcast topology sync: %v", p.localNode.ID, err)
+		}
+		return
+	}
+
+	askedPeer := peers[rand.Intn(len(peers))]
+	logging.Debug("[%s] Topology repair: requesting peer list from %s", p.localNode.ID, askedPeer.ID)
+	if err := p.Send(ctx, askedPeer, msg); err != nil {
+		// Ask another randomly chosen peer on the next tick instead of
+		// waiting a whole interval.
+		logging.Debug("[%s] Topology repair request to %s failed: %v", p.localNode.ID, askedPeer.ID, err)
+		p.peersMutex.Lock()
+		p.ticksUntilTopologyRepair = 1
+		p.peersMutex.Unlock()
 	}
 }

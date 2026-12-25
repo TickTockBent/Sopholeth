@@ -360,6 +360,11 @@ func TestTopologySyncConvergesWithoutReplyLoop(t *testing.T) {
 			t.Fatalf("A learned unexpected peer %s", peer.ID)
 		}
 	}
+	// With enough peers A asks only once per repair interval (#165); this
+	// tick is not that one.
+	protocols[nodeA.ID].peersMutex.Lock()
+	protocols[nodeA.ID].ticksUntilTopologyRepair = topologyRepairIntervalTicks
+	protocols[nodeA.ID].peersMutex.Unlock()
 	protocols[nodeA.ID].performTopologySync(context.Background())
 	if count := drain(); count != 0 {
 		t.Fatalf("fully peered node sent %d messages, want none", count)

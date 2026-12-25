@@ -193,9 +193,11 @@ All nodes run the same software, with separate discovery and connection roles:
 These roles can overlap. They route and discover peers; they do not confer
 ownership of client data. Roots do not approve client writes.
 
-An under-peered node sends `SYNC_REQUEST` to ask known peers for topology.
+An under-peered node (fewer than replication factor − 1 peers) sends
+`SYNC_REQUEST` to every known peer on each 30-second tick to ask for topology.
 Each response is a one-way `SYNC` announcement, including the responder's own
-entry. The announcements are queued on the requester's send queue, so
+entry and leaving out any peer whose last health check failed. The
+announcements are queued on the requester's send queue, so
 answering a `SYNC_REQUEST` never holds the inbound handler on the network. Bootstrap notifications and WebSocket welcome entries also use `SYNC`;
 announcements never request another peer list. This prevents an endless exchange
 when two nodes remain below their desired peer count. Upgrade participating
@@ -222,6 +224,48 @@ address, not the operator; joining stays open. Give long-running nodes a fixed
 `NODE_ID` and a reachable `NODE_ADDRESS` or `NODE_HTTP_ORIGIN` (see
 [configuration](configuration.md)). Upgrade nodes together: an older peer
 does not echo `in_reply_to`, so a newer node evicts it after three rounds.
+
+#### Re-learning an evicted peer
+
+Eviction is a local decision, and it can be wrong: a link that fails in one
+direction for three rounds makes both ends evict each other, because the
+`PONG` travels the failed direction for one of them. Two things bring a live
+peer back, both through the same `SYNC_REQUEST` (#165):
+
+- Every 10 ticks (5 minutes, starting at a random tick so nodes do not ask
+  together) a node that is not under-peered sends one `SYNC_REQUEST` to one
+  randomly chosen peer. A neighbour that still reaches the lost peer names
+  it. A request that cannot be sent is tried with another peer on the next
+  tick.
+- A `PING` from a sender the node does not list gets no `PONG`, since the
+  node has no route to it, but makes the node send that request on its next
+  tick. So when one node re-learns the other, the other follows within a
+  round, and neither evicts the other again for want of an answer. The
+  `PING` itself adds no peer.
+
+Two nodes that evicted each other list each other again within about six
+minutes of the link working (one interval, then a round each way), provided
+the peer they ask reaches both. This is local peer-table repair, not a membership protocol: no node's
+list is authoritative, nothing is agreed, and a referral is still an
+unauthenticated route that the health check then tests. A re-learned peer
+receives writes made from then on. Writes it missed are not sent again.
+
+Cost: one request and one `SYNC` per peer the responder lists (at most the
+128-message send queue), so a mesh of N nodes exchanges about N² repair
+messages per 10 ticks against 2·N·(N−1) `PING`s and `PONG`s per tick, about
+5% more messages for any N (12 nodes: 264 per tick, plus 14.4 on average).
+A sender of `PING`s under unlisted IDs can raise one node's requests to one
+per tick and no further.
+
+Peers that are gone stay gone. With rounds on schedule, every node counts a
+failed health check for a dead peer before any node evicts it, and a responder
+does not name a peer with a failed check, so the dead peer is no longer
+announced when the first node could learn it again. Two cases do come back
+for a bounded time. A node that others reach but this node cannot is
+re-learned once per interval and evicted again three rounds later, for as
+long as the fault lasts. An ID retired after a restart can be named once by
+a neighbour that has not yet pinged the new process; it is retired again in
+the next round.
 
 Private deployments supply manual HTTP seed addresses. Public discovery uses
 a compiled public TUF bundle to verify an HTTPS bootstrap directory and
