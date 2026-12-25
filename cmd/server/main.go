@@ -134,6 +134,14 @@ func main() {
 	if globalRateLimit <= 0 {
 		log.Fatalf("NODE_GLOBAL_RATE_LIMIT must be a positive number of requests per second, got %d", globalRateLimit)
 	}
+	maxConnections := envInt("NODE_MAX_CONNECTIONS", node.DefaultMaxConnections)
+	if maxConnections <= 0 {
+		log.Fatalf("NODE_MAX_CONNECTIONS must be a positive number of connections, got %d", maxConnections)
+	}
+	maxConnectionsPerClient := envInt("NODE_MAX_CONNECTIONS_PER_CLIENT", node.DefaultMaxConnectionsPerClient)
+	if maxConnectionsPerClient <= 0 {
+		log.Fatalf("NODE_MAX_CONNECTIONS_PER_CLIENT must be a positive number of connections, got %d", maxConnectionsPerClient)
+	}
 	maxStorageMB := envInt("NODE_MAX_STORAGE_MB", defaultStorageMB)
 	writeTimeout := envInt("NODE_WRITE_TIMEOUT", 5) // seconds
 	clusterSecret := os.Getenv("NODE_CLUSTER_SECRET")
@@ -325,6 +333,7 @@ func main() {
 		logging.Info("  Gossip authentication: none (open mode)")
 	}
 	logging.Info("  Rate limit: %d/s per client, %d/s per node. Trusted proxies: %s", rateLimit, globalRateLimit, trustedProxies)
+	logging.Info("  Connections: %d per client, %d per node", maxConnectionsPerClient, maxConnections)
 	if pprofEnabled {
 		logging.Info("  pprof: enabled on %s (do not expose in untrusted environments)", pprofAddr)
 	}
@@ -341,13 +350,14 @@ func main() {
 		httpPort = tcpAddr.Port
 		logging.Info("  HTTP listener bound to :%d", httpPort)
 	}
-	// Outer mux routes /v1/ws directly (bypassing data-plane middleware)
-	// and delegates everything else to the gorilla router. http.NewServeMux
-	// longest-prefix match means /v1/ws is consumed here, "/" catches the rest.
-	outerMux := http.NewServeMux()
-	outerMux.HandleFunc("/v1/ws", server.wsHandler)
-	outerMux.Handle("/", server.Router())
-	httpServer := &http.Server{Handler: outerMux}
+	// Cap open connections in total and per client; the server's timeouts
+	// bound how long each may stall (#219).
+	listener = node.NewConnectionLimiter(node.ConnectionLimiterConfig{
+		MaxConnections:          maxConnections,
+		MaxConnectionsPerClient: maxConnectionsPerClient,
+		TrustedProxies:          trustedProxies,
+	}).Listener(listener)
+	httpServer := server.newHTTPServer()
 
 	// Optional pprof server on a separate listener (diagnostic plane).
 	// Uses http.DefaultServeMux which has pprof handlers auto-registered
@@ -501,6 +511,11 @@ type HTTPServer struct {
 	// Zero means defaultRequestTimeout for either. Tests shorten them.
 	requestTimeout     time.Duration
 	putBodyReadTimeout time.Duration
+	// Server-level bounds; zero means the default in http_limits.go.
+	readHeaderTimeout    time.Duration
+	requestReadTimeout   time.Duration
+	responseWriteTimeout time.Duration
+	idleTimeout          time.Duration
 }
 
 const defaultRequestTimeout = 30 * time.Second
@@ -563,7 +578,7 @@ func (s *HTTPServer) Router() *mux.Router {
 	// /v1/ws is intentionally NOT registered here. The WebSocket upgrade
 	// needs Hijack() and a long-lived connection, both of which fight the
 	// http.TimeoutHandler + MaxRequestSize wrappers above. It's wired
-	// directly on the outer mux below.
+	// directly on the outer mux in newHTTPServer.
 
 	r.NotFoundHandler = http.HandlerFunc(s.notFoundHandler)
 
@@ -694,6 +709,13 @@ func (s *HTTPServer) putHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Error(w, "Failed to read request body", http.StatusBadRequest)
 		return
+	}
+
+	// From here the answer may come after a quorum wait longer than the
+	// server-wide write deadline, so the response starts its own (#219).
+	w = &freshWriteDeadlineWriter{
+		ResponseWriter: w,
+		timeout:        durationOr(s.responseWriteTimeout, defaultResponseWriteTimeout),
 	}
 
 	// TTL from header or query param

@@ -87,6 +87,8 @@ remain tracked in #177/#178.
 | `NODE_CLUSTER_SECRET` | Empty | Optional shared HMAC secret for peer traffic; does not authenticate clients. |
 | `NODE_RATE_LIMIT` | `100` | HTTP requests per second per client (burst: twice this). Must be positive. |
 | `NODE_GLOBAL_RATE_LIMIT` | `2000` | HTTP requests per second across all clients (burst: twice this). Must be positive. |
+| `NODE_MAX_CONNECTIONS` | `1024` | Open connections on the HTTP port, across all clients. Must be positive. |
+| `NODE_MAX_CONNECTIONS_PER_CLIENT` | `256` | Open connections on the HTTP port from one client. Must be positive. |
 | `NODE_TRUST_PROXY` | `false` | Proxies whose forwarding headers are believed: `false`, `true` (loopback and private ranges), or a list of addresses and CIDR prefixes. |
 | `NODE_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`. |
 | `NODE_STREAM` | Enabled | Set to `off` to disable `/v1/stream`. See [stream limits](api.md#live-stream). |
@@ -109,6 +111,60 @@ rate-limited.
 The node keeps at most 65,536 client entries (about 10 MiB), evicting the
 least recently used. An evicted client starts again with a full allowance;
 eviction never refuses a request.
+
+### Connection limits and timeouts
+
+These protect a node that clients reach directly from connections that are
+opened and then held: headers or a body sent a byte at a time, a response
+never read, or keep-alive connections left idle. A reverse proxy in front of
+the node normally absorbs these first; the node's own bounds still apply.
+
+The timeouts are fixed:
+
+| Bound | Value | When it passes |
+| --- | --- | --- |
+| Request line and headers | 10 s | The connection is closed without a response. |
+| Whole request, headers and body | 30 s | The body read fails; the request is answered `400` or the connection is closed. A `PUT` gets 30 s for its body alone. |
+| Response | 60 s from the end of the headers | The connection is closed. This covers the 30-second handler timeout and then 30 s for the client to read the response. |
+| Idle keep-alive connection | 120 s | The connection is closed. Go HTTP clients, peers included, drop idle connections after 90 s, so they close first. |
+| Request line and headers size | 6 × `NODE_MAX_KEY_BYTES` + 8 KiB (14 KiB by default) | `431`. Sized for two percent-encoded keys (`prefix` and `cursor` on `/v1/keys`) plus 8 KiB for everything else. |
+
+Three kinds of request are meant to outlast the response bound and do: a
+`PUT` waiting for quorum starts a fresh 30 s when it begins its answer, so
+`NODE_WRITE_TIMEOUT` may be any length; `/v1/stream` allows 5 s per event,
+however long the stream stays open; a `/v1/ws` attachment has no HTTP
+deadline once upgraded.
+
+The caps count open TCP connections on the HTTP port, including streams and
+WebSocket attachments. Over `NODE_MAX_CONNECTIONS` a new connection is
+answered `503`; over `NODE_MAX_CONNECTIONS_PER_CLIENT` it is answered `429`.
+Both carry `Retry-After: 1` and are then closed, and are counted in
+`http_global_refused_connections_total` and
+`http_client_refused_connections_total`. `http_open_connections` shows the
+current count. The refusal is written as soon as the connection is accepted,
+so a client that had already sent its request may see a reset instead.
+
+A client is counted as for [rate limits](#rate-limits) (one IPv4 address or
+one IPv6 `/64`), but by the address of the TCP connection: the cap is applied
+before any header is read, so forwarding headers play no part. Two
+consequences:
+
+- Connections from a [trusted proxy](#trusted-proxies) count toward the
+  node-wide cap only. The proxy carries every client behind it, and only the
+  proxy can limit connections per client. Set `NODE_MAX_CONNECTIONS` at or
+  above the number of upstream connections the proxy may open. With
+  `NODE_TRUST_PROXY=true`, direct clients at private addresses are exempt from
+  the per-client cap too.
+- Peers are not exempt, unlike with rate limits: when a connection is
+  accepted nothing distinguishes a peer from any other source. The per-client
+  default leaves room for peer gossip and for several clients or nodes behind
+  one address. Raise it for a load generator or many nodes behind one
+  address.
+
+Both caps are settings because the right values depend on the host's file
+descriptor limit and memory and on what shares an address in front of the
+node. The node keeps a count per client only while that client has a
+connection open.
 
 ### Trusted proxies
 

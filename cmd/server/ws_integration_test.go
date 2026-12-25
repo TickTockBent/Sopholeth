@@ -33,6 +33,24 @@ func newSubstrateTestServer(t *testing.T) (*httptest.Server, *cluster.ClusterNod
 // local write alone cannot meet.
 func newSubstrateTestServerWith(t *testing.T, replicationFactor int, writeTimeout time.Duration) (*httptest.Server, *cluster.ClusterNode, *tree.Manager, func()) {
 	t.Helper()
+	server, cn, tm, stopNode := newSubstrateHTTPServer(t, replicationFactor, writeTimeout)
+
+	outerMux := http.NewServeMux()
+	outerMux.HandleFunc("/v1/ws", server.wsHandler)
+	outerMux.Handle("/", server.Router())
+	srv := httptest.NewServer(outerMux)
+
+	cleanup := func() {
+		srv.Close()
+		stopNode()
+	}
+	return srv, cn, tm, cleanup
+}
+
+// newSubstrateHTTPServer builds the substrate HTTPServer without a listener,
+// for tests that serve it their own way.
+func newSubstrateHTTPServer(t *testing.T, replicationFactor int, writeTimeout time.Duration) (*HTTPServer, *cluster.ClusterNode, *tree.Manager, func()) {
+	t.Helper()
 	cn := cluster.NewClusterNode(
 		"substrate-1", "127.0.0.1", 0, 0,
 		replicationFactor, 0, writeTimeout, "", "default",
@@ -63,19 +81,13 @@ func newSubstrateTestServerWith(t *testing.T, replicationFactor int, writeTimeou
 		securityMW:  securityMW,
 	}
 
-	outerMux := http.NewServeMux()
-	outerMux.HandleFunc("/v1/ws", server.wsHandler)
-	outerMux.Handle("/", server.Router())
-	srv := httptest.NewServer(outerMux)
-
-	cleanup := func() {
-		srv.Close()
+	stopNode := func() {
 		securityMW.Close()
 		tm.Stop()
 		cn.Stop()
 		cancel()
 	}
-	return srv, cn, tm, cleanup
+	return server, cn, tm, stopNode
 }
 
 // dialWS opens a raw WS to the given httptest server's /v1/ws.

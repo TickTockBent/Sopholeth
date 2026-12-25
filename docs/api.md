@@ -160,6 +160,14 @@ with `Retry-After: 1` when a limit is reached; see
 [rate limits](configuration.md#rate-limits). `/v1/gossip/message` and
 `/v1/bootstrap` are not rate-limited.
 
+A node also bounds how long a request may take to send and a response to be
+read, and how many connections it holds open. A request whose line and
+headers exceed the node's bound (14 KiB by default) is answered `431`. A
+connection over the node's connection cap is answered `503`, and one over
+the per-client cap `429`, each with `Retry-After: 1`, and closed. A client
+that stalls is disconnected. See
+[connection limits and timeouts](configuration.md#connection-limits-and-timeouts).
+
 Gossip and WebSocket traffic use the HTTP port. There is no separate gossip
 listener. Health alone does not establish replication, quorum, or public
 discovery readiness.
