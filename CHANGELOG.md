@@ -218,6 +218,16 @@
     tool error; it was truncated to `600`. `600.0` is still accepted. A
     number too large for an integer (`1e300`) is now clamped to the maximum
     TTL like any other large value; on amd64 it was stored with the minimum.
+- Refuse command-line arguments the node does not know (#177). The node
+  looked for the exact string `--mcp` among its arguments and ignored
+  everything else, so `--mcp=true`, `-mcp` and any typo started a standalone
+  node with standalone defaults (public network, port 8080, every
+  interface) where an embedded MCP node was meant. The command line is now
+  parsed: `--mcp`, `-mcp` and `--mcp=true` select MCP mode, `--mcp=false`
+  does not, `-h` and `--help` print the usage, and any other argument stops
+  the node with exit status 2 and the usage, before it binds a port.
+  Compatibility: a launcher that passed extra arguments, which were ignored,
+  must stop passing them.
 - Two MCP corrections (#177).
   - `store` computed `expires_at` after the write returned, so a `pending`
     result reported an expiry late by the whole `NODE_WRITE_TIMEOUT`. The

@@ -237,8 +237,11 @@ control transport exposure, but CORS is not client authentication. See
 
 ## MCP tools
 
-Run the locally built `server --mcp` through an MCP client. The server hosts an
-embedded node and exposes these tool IDs:
+Run the locally built `server --mcp` through an MCP client. `--mcp` is the
+node's only command-line flag (`-mcp` and `--mcp=true` mean the same); any
+other argument stops the node with exit status 2 and a usage message, so a
+mistyped flag does not start a standalone node. The server hosts an embedded
+node and exposes these tool IDs:
 
 | Tool | Arguments | Result |
 | --- | --- | --- |

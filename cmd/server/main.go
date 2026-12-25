@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -76,13 +77,17 @@ func init() {
 }
 
 func main() {
-	// Detect --mcp before logging.Init so embedded-defaults override env-derived ones.
-	mcpMode := false
-	for _, arg := range os.Args[1:] {
-		if arg == "--mcp" {
-			mcpMode = true
-			break
-		}
+	// Read the command line before logging.Init so embedded-defaults override
+	// env-derived ones. An argument the node does not know stops it here:
+	// starting anyway would run a standalone node where --mcp was meant.
+	mcpMode, err := parseArguments(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprint(os.Stdout, commandLineUsage)
+		return
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "server: %v\n%s", err, commandLineUsage)
+		os.Exit(2)
 	}
 
 	if mcpMode {
@@ -500,6 +505,31 @@ func handleShutdownSignals(signals <-chan os.Signal, beginShutdown func(), exit 
 		exit(forcedExitCode)
 	}()
 	beginShutdown()
+}
+
+const commandLineUsage = `usage: server [--mcp]
+
+  --mcp   serve MCP over stdio with an embedded node
+
+Everything else is set through NODE_* environment variables; see
+docs/configuration.md.
+`
+
+// parseArguments reads the node's command line, which has one optional flag.
+// --mcp, -mcp, --mcp=true and --mcp=false are accepted, as the flag package
+// reads them. Any other flag, a value that is not a boolean, or a positional
+// argument is an error, and -h or --help returns flag.ErrHelp.
+func parseArguments(arguments []string) (mcpMode bool, err error) {
+	flagSet := flag.NewFlagSet("server", flag.ContinueOnError)
+	flagSet.SetOutput(io.Discard) // main prints the error and the usage
+	flagSet.BoolVar(&mcpMode, "mcp", false, "serve MCP over stdio with an embedded node")
+	if err := flagSet.Parse(arguments); err != nil {
+		return false, err
+	}
+	if flagSet.NArg() > 0 {
+		return false, fmt.Errorf("unexpected argument %q", flagSet.Arg(0))
+	}
+	return mcpMode, nil
 }
 
 // envInt reads an environment variable as int with a default fallback.
