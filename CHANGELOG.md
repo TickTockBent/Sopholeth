@@ -279,7 +279,30 @@
   HTTP client, which resends such a request on a new connection. Nothing is
   added on the wire. A send on a new connection, a refused connection and a
   timeout are not resent, so a peer that is down still costs one failed send.
-  This covers HTTP/1.1 connections; HTTP/2 has its own rules and is unchanged.
+  This covers HTTP/1.1 connections; the next entry covers HTTP/2.
+- Close an HTTP/2 gossip connection that has stopped answering (CLO-869). A
+  node speaks HTTP/2 to a peer behind a TLS proxy or CDN, and the resend
+  above does not apply there. When such a connection went dead without being
+  closed (the path dropped packets, or a middlebox lost its state), it stayed
+  in use: every send to that peer waited out the 5-second timeout and failed,
+  and a new connection was tried only after as many failed sends as the peer
+  allows concurrent streams (250, measured against a Go server). The default
+  gossip client now runs Go's HTTP/2 health check: a connection that has
+  delivered nothing for 10 seconds is pinged, and closed if the ping is not
+  answered within 5 seconds. A dead connection is therefore closed at most 15
+  seconds after its last frame, inside one 30-second gossip ping interval: a
+  connection that dies while idle is replaced before the next ping round, and
+  no send fails. The 15 seconds are longer than the send timeout, so a send
+  in flight when the connection dies, or written to it before it is closed,
+  still times out, and so can the sends after it in that window; the first
+  send after the close dials. An idle HTTP/2 connection to a peer now carries
+  one HTTP/2 PING frame every 10 seconds, a rate kept low because it crosses
+  proxies and CDNs.
+  Two cases were measured and left alone: a close announced with GOAWAY, as
+  servers send for an idle connection, is already resent by Go on a new
+  connection; a close without GOAWAY that arrives just as a send is written
+  still costs that one send. HTTP/1.1 connections and the bootstrap client
+  are unchanged.
 - Cap inbound WebSocket messages at 10 MiB on every connection, substrate
   and transient side (#154). Nothing bounded them before, so one peer could
   send a single huge frame and the node buffered all of it before any
