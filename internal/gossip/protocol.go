@@ -193,7 +193,6 @@ type Protocol struct {
 	rootBindings      map[NodeID]PeerBinding // last verified root routes, independent of role expiry
 	peersMutex        sync.RWMutex
 	replicationFactor int
-	quorumSize        int
 	clusterSecret     string
 	messageHandler    func(*Message) error
 	transport         Transport
@@ -230,14 +229,12 @@ func (p *Protocol) ConfigureBootstrap(client *http.Client, check func(string, []
 }
 
 func NewProtocol(localNode *Node, replicationFactor int, clusterSecret string) *Protocol {
-	quorumSize := (replicationFactor / 2) + 1
 	protocol := &Protocol{
 		localNode:         localNode,
 		peers:             make(map[NodeID]*Node),
 		peerFailures:      make(map[NodeID]int),
 		pendingProbes:     make(map[NodeID]string),
 		replicationFactor: replicationFactor,
-		quorumSize:        quorumSize,
 		clusterSecret:     clusterSecret,
 		stopChan:          make(chan struct{}),
 		seenMessages:      newSeenCache(maxSeenMessages, seenMessageTTL, time.Now),

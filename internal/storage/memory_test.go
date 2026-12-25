@@ -242,22 +242,6 @@ func TestRangeEarlyStop(t *testing.T) {
 	}
 }
 
-func TestGetStats(t *testing.T) {
-	store := newTestStore(0)
-	defer store.Close()
-
-	store.Put("a", []byte("hello"), 5*time.Second)
-	store.Put("b", []byte("world!"), 5*time.Second)
-
-	count, size := store.GetStats()
-	if count != 2 {
-		t.Fatalf("count = %d, want 2", count)
-	}
-	if size != 11 {
-		t.Fatalf("size = %d, want 11", size)
-	}
-}
-
 // --- Capacity limit tests ---
 
 func TestCapacityLimitRejectsWrite(t *testing.T) {

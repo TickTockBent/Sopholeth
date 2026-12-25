@@ -1,7 +1,6 @@
 package node
 
 import (
-	"context"
 	"net/http"
 	"strings"
 	"sync"
@@ -9,12 +8,6 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 )
-
-// contextKey is an unexported type for context value keys, preventing collisions
-// with keys defined in other packages.
-type contextKey string
-
-const clientIPKey contextKey = "client_ip"
 
 // SecurityMiddleware provides various security features
 type SecurityMiddleware struct {
@@ -106,11 +99,7 @@ func (sm *SecurityMiddleware) Middleware(next http.Handler) http.Handler {
 		sm.applySecurityHeaders(w)
 
 		// Check rate limiting (peer endpoints exempt — see peerEndpoints comment)
-		clientAddr, clientAddrKnown := sm.trustedProxies.clientAddr(r)
-		clientIP := r.RemoteAddr
-		if clientAddrKnown {
-			clientIP = clientAddr.String()
-		}
+		clientAddr, _ := sm.trustedProxies.clientAddr(r)
 		if !peerEndpoints[r.URL.Path] {
 			switch sm.rateLimiter.Allow(clientAddr) {
 			case LimitClient:
@@ -139,11 +128,6 @@ func (sm *SecurityMiddleware) Middleware(next http.Handler) http.Handler {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
-
-		// Add security context
-		ctx := r.Context()
-		ctx = context.WithValue(ctx, clientIPKey, clientIP)
-		r = r.WithContext(ctx)
 
 		next.ServeHTTP(w, r)
 	})

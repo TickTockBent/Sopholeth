@@ -49,9 +49,12 @@ func fillWithSmallEntries(t *testing.T, store *MemoryStore, firstIndex, entryCou
 
 func smallEntryCharge() int64 { return entryCharge(backlogKey(0), 0) }
 
+// entryCount is the number of entries the store holds, expired ones that have
+// not been swept yet included.
 func entryCount(store *MemoryStore) int {
-	count, _ := store.GetStats()
-	return count
+	store.mutex.RLock()
+	defer store.mutex.RUnlock()
+	return len(store.data)
 }
 
 func waitForEntryCount(t *testing.T, store *MemoryStore, wantCount int) {

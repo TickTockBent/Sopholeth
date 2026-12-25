@@ -469,14 +469,21 @@ func envInt(key string, defaultVal int) int {
 	return defaultVal
 }
 
-// CORS middleware
+// corsAllowedMethods lists every method the router in Router serves.
+const corsAllowedMethods = "GET, HEAD, PUT, POST, OPTIONS"
+
+// corsMiddleware allows any origin by echoing the request's Origin header.
+// Because the response then differs by Origin, it carries Vary: Origin on
+// every response, so a shared cache does not hand one origin's copy to
+// another.
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Origin")
 		origin := r.Header.Get("Origin")
 		if origin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, PUT, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", corsAllowedMethods)
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-TTL")
 		w.Header().Set("Access-Control-Expose-Headers", "X-Created-At, X-Original-TTL, X-Remaining-TTL")
 		w.Header().Set("Access-Control-Max-Age", "3600")
@@ -586,13 +593,17 @@ func (s *HTTPServer) Router() *mux.Router {
 }
 
 // notFoundHandler turns the implicit 404 from gorilla/mux on slash-containing
-// keys into an explicit 400 with a useful message. Keys are opaque, single-
+// and empty keys into an explicit 400 with a useful message. Keys are opaque, single-
 // segment strings (see docs/patterns.md); a request to `/v1/data/foo%2Fbar`
 // gets the path decoded by gorilla/mux to `/v1/data/foo/bar` before route
 // matching, which fails the `{key}` pattern. Without this handler clients
 // see a generic 404 and can't tell whether the key expired or was malformed
 // at the wire (#91).
 func (s *HTTPServer) notFoundHandler(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1/data/" {
+		http.Error(w, "key must not be empty", http.StatusBadRequest)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/v1/data/") {
 		http.Error(w, "key must not contain '/'", http.StatusBadRequest)
 		return

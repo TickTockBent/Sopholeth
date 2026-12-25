@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -146,5 +147,49 @@ func TestHeartbeatStopsOnClose(t *testing.T) {
 				t.Fatal("heartbeat goroutine still running after the connection ended")
 			}
 		})
+	}
+}
+
+// TestHeartbeatStopSurvivesConcurrentClose ends one connection from every
+// direction at the same moment: local Close, local Terminate, StopHeartbeat,
+// and the peer terminating so the read loop tears down too. Each of them
+// closes the heartbeat stop channel; it must be closed exactly once, without
+// a panic or a data race, and the heartbeat goroutine must end.
+func TestHeartbeatStopSurvivesConcurrentClose(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		server, client, cleanup := newPair(t, "")
+		client.StartHeartbeatEvery(time.Hour)
+
+		closers := []func(){
+			func() { client.Close(websocket.CloseNormalClosure, "") },
+			client.Terminate,
+			client.StopHeartbeat,
+			client.closeHeartbeat,
+			server.Terminate,
+		}
+		startTogether := make(chan struct{})
+		var closersFinished sync.WaitGroup
+		for _, closer := range closers {
+			closersFinished.Add(1)
+			go func() {
+				defer closersFinished.Done()
+				<-startTogether
+				closer()
+			}()
+		}
+		close(startTogether)
+		closersFinished.Wait()
+
+		if !waitReturns(client, 5*time.Second) {
+			cleanup()
+			t.Fatalf("round %d: heartbeat goroutine still running after the connection ended", round)
+		}
+		select {
+		case <-client.heartbeatStop:
+		default:
+			cleanup()
+			t.Fatalf("round %d: heartbeat stop channel still open", round)
+		}
+		cleanup()
 	}
 }

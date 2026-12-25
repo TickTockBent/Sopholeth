@@ -31,9 +31,20 @@
 - Stop setting the legacy `NODE_GOSSIP_PORT` in the development
   `docker-compose.yml`. No listener binds that port. The setting itself and the
   advertised `port` field stay until the next wire-contract change.
+- Remove code nothing read (`Protocol.quorumSize`, the `client_ip` request
+  context value, `MemoryStore.GetStats`), close the WebSocket heartbeat stop
+  channel with `sync.Once` instead of recovering from a double close, and
+  correct a stale comment in the dashboard orchestrator (CLO-719).
 
 ### HTTP ingress
 
+- Send `Vary: Origin` on every response that passes the CORS middleware, and
+  list `HEAD` in `Access-Control-Allow-Methods` (CLO-719). The node echoes the
+  request's `Origin` in `Access-Control-Allow-Origin`, so a shared cache could
+  have served one origin's copy to another. `HEAD /v1/data/{key}` was already
+  served but not listed.
+- Answer a request with no key (`/v1/data/`) with `400 key must not be empty`
+  (CLO-719). It was answered `400 key must not contain '/'`.
 - Bound header, body, response and idle time and cap connections on the node
   HTTP server (#219). The server set no timeouts and accepted any number of
   connections, so a client could hold connections open indefinitely by

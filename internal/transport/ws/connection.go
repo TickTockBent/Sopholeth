@@ -93,10 +93,11 @@ type Connection struct {
 	gossipQueue chan *gossip.Message
 	writerOnce  sync.Once
 
-	missedPongs      atomic.Int32
-	heartbeatStop    chan struct{}
-	heartbeatStarted atomic.Bool
-	heartbeatPeriod  time.Duration
+	missedPongs       atomic.Int32
+	heartbeatStop     chan struct{}
+	heartbeatStopOnce sync.Once
+	heartbeatStarted  atomic.Bool
+	heartbeatPeriod   time.Duration
 
 	handlersMu         sync.RWMutex
 	onMessage          func(*gossip.Message)
@@ -406,13 +407,11 @@ func (c *Connection) StopHeartbeat() {
 	}
 }
 
+// closeHeartbeat closes heartbeatStop exactly once. Close, Terminate, the read
+// loop seeing the peer go away, and StopHeartbeat can all reach it at the same
+// moment.
 func (c *Connection) closeHeartbeat() {
-	defer func() { _ = recover() }()
-	select {
-	case <-c.heartbeatStop:
-	default:
-		close(c.heartbeatStop)
-	}
+	c.heartbeatStopOnce.Do(func() { close(c.heartbeatStop) })
 }
 
 func (c *Connection) heartbeatLoop(interval time.Duration) {
