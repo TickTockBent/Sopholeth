@@ -109,6 +109,10 @@ func (wire *SimpleMessage) ToMessage() *Message {
 // defaultGossipTimeout bounds one gossip send when the caller sets none.
 const defaultGossipTimeout = 5 * time.Second
 
+// replayableRequestHeader is the header key net/http's Transport checks
+// before resending a POST that failed on a reused connection.
+const replayableRequestHeader = "Idempotency-Key"
+
 // HTTPTransport implements gossip communication over HTTP
 type HTTPTransport struct {
 	localNode      *Node
@@ -191,6 +195,20 @@ func (t *HTTPTransport) Send(ctx context.Context, node *Node, msg *Message) erro
 		return fmt.Errorf("failed to create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// Let net/http resend this POST when it was written to a pooled
+	// connection the peer had already closed (CLO-864). A node's HTTP server,
+	// nginx and Cloudflare all close idle connections, and a send can pick
+	// one up before the close is seen; net/http resends on a new connection
+	// only for a request it considers replayable, which a POST is not by
+	// default, so the message was lost. A key with no values marks the
+	// request replayable and puts no header on the wire. NewRequest already
+	// set GetBody for the bytes.Buffer body. net/http resends only after a
+	// failure on a reused connection, never on a new one, and never after a
+	// timeout or a failed dial, so a peer that is down still costs one
+	// failed send. The peer may get the message twice if it read the first
+	// copy before closing; a second PUT is dropped by message ID and a
+	// sender's ACK counts once per write.
+	req.Header[replayableRequestHeader] = []string{}
 	if t.clusterSecret != "" {
 		req.Header.Set(SignatureHeader, SignBody(t.clusterSecret, jsonData))
 	}

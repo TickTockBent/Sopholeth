@@ -187,6 +187,17 @@
 
 ### Replication
 
+- Resend a gossip message that was written to a dead pooled connection
+  (CLO-864). A node keeps HTTP connections to its peers open between sends.
+  When a peer, or the proxy in front of it, closed an idle connection and the
+  next send was written to it before the close was seen, the send failed with
+  `EOF` or `server closed idle connection` and the message was dropped: a
+  `PING` lost this way counted toward eviction, and a replication `PUT` left
+  that peer without the write. Gossip POSTs are now marked replayable for Go's
+  HTTP client, which resends such a request on a new connection. Nothing is
+  added on the wire. A send on a new connection, a refused connection and a
+  timeout are not resent, so a peer that is down still costs one failed send.
+  This covers HTTP/1.1 connections; HTTP/2 has its own rules and is unchanged.
 - Cap inbound WebSocket messages at 10 MiB on every connection, substrate
   and transient side (#154). Nothing bounded them before, so one peer could
   send a single huge frame and the node buffered all of it before any
