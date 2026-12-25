@@ -10,15 +10,19 @@ import (
 
 // SecurityMiddleware provides various security features
 type SecurityMiddleware struct {
-	rateLimiter    *RateLimiter
-	maxRequestSize int64
-	trustedProxies TrustedProxies
-	metrics        *SecurityMetrics
+	rateLimiter *RateLimiter
+	// peerRateLimiter limits each sender on the peer endpoints. It is
+	// separate state from rateLimiter and has no node-wide ceiling.
+	peerRateLimiter *RateLimiter
+	maxRequestSize  int64
+	trustedProxies  TrustedProxies
+	metrics         *SecurityMetrics
 }
 
 type SecurityMetrics struct {
 	rateLimitedRequests       prometheus.Counter
 	globalRateLimitedRequests prometheus.Counter
+	peerRateLimitedRequests   prometheus.Counter
 	oversizedRequests         prometheus.Counter
 }
 
@@ -38,6 +42,10 @@ func newSecurityMetrics() *SecurityMetrics {
 				Name: "http_global_rate_limited_requests_total",
 				Help: "Total number of requests refused by the node-wide rate ceiling",
 			}),
+			peerRateLimitedRequests: prometheus.NewCounter(prometheus.CounterOpts{
+				Name: "http_peer_rate_limited_requests_total",
+				Help: "Total number of peer gossip and bootstrap requests refused by the per-sender peer rate limit",
+			}),
 			oversizedRequests: prometheus.NewCounter(prometheus.CounterOpts{
 				Name: "http_oversized_requests_total",
 				Help: "Total number of oversized requests rejected",
@@ -46,6 +54,7 @@ func newSecurityMetrics() *SecurityMetrics {
 		prometheus.MustRegister(
 			sharedSecurityMetrics.rateLimitedRequests,
 			sharedSecurityMetrics.globalRateLimitedRequests,
+			sharedSecurityMetrics.peerRateLimitedRequests,
 			sharedSecurityMetrics.oversizedRequests,
 		)
 	})
@@ -54,33 +63,46 @@ func newSecurityMetrics() *SecurityMetrics {
 
 // SecurityConfig configures NewSecurityMiddleware.
 type SecurityConfig struct {
-	RateLimit      RateLimiterConfig
+	RateLimit RateLimiterConfig
+	// PeerRate and PeerBurst limit each sender on the peer endpoints
+	// (requests per second). Both must be positive.
+	PeerRate       int
+	PeerBurst      int
 	MaxRequestSize int64
 	TrustedProxies TrustedProxies
 }
 
 func NewSecurityMiddleware(config SecurityConfig) *SecurityMiddleware {
 	return &SecurityMiddleware{
-		rateLimiter:    NewRateLimiter(config.RateLimit),
+		rateLimiter: NewRateLimiter(config.RateLimit),
+		peerRateLimiter: NewRateLimiter(RateLimiterConfig{
+			PerClientRate:  config.PeerRate,
+			PerClientBurst: config.PeerBurst,
+			NoGlobalLimit:  true,
+		}),
 		maxRequestSize: config.MaxRequestSize,
 		trustedProxies: config.TrustedProxies,
 		metrics:        newSecurityMetrics(),
 	}
 }
 
-// peerEndpoints are inter-cluster paths that the per-IP rate limiter must
-// not apply to. Two reasons:
-//  1. When NODE_CLUSTER_SECRET is set, these endpoints are HMAC-gated
-//     already (verifyGossipSignature). Authenticated peer traffic at
-//     cluster volumes legitimately exceeds the client-tier per-IP rate.
-//  2. In open mode, the operator has explicitly accepted no-auth on the
-//     cluster plane — applying a client-tier rate limit there is
-//     inconsistent with that trust model.
+// peerEndpoints are the paths nodes use to talk to each other. They are
+// limited per sender by peerRateLimiter and not by the client limiter.
 //
-// Either way, applying the client rate limit here was the F6 burn-in
-// symptom: peer-to-peer gossip got 429'd and the cluster broke at modest
-// volumes (#86). Other security checks (size, headers) still
-// apply to peer endpoints.
+// Peer traffic needs a limit of its own, on both sides:
+//   - The client limit is too low for it. One peer legitimately sends far
+//     more than one client: applying the client limit here refused
+//     peer-to-peer gossip and broke replication at modest volumes (#86).
+//   - No limit is too high. A peer endpoint is reachable by whoever can reach
+//     the node, and without NODE_CLUSTER_SECRET any sender's gossip is
+//     accepted, so an unlimited path lets one sender write past both the
+//     per-client limit and the node-wide ceiling (CLO-833).
+//
+// The two limiters share no state: gossip uses none of a sender's client
+// allowance or of the node-wide ceiling, and client requests use none of its
+// peer allowance. Senders are keyed like clients (rateLimitKey), so peers
+// that arrive from one address share one bucket. The other security checks
+// (size, headers) apply to peer endpoints as to any other.
 var peerEndpoints = map[string]bool{
 	"/v1/gossip/message": true,
 	"/v1/bootstrap":      true,
@@ -91,9 +113,18 @@ func (sm *SecurityMiddleware) Middleware(next http.Handler) http.Handler {
 		// Apply security headers
 		sm.applySecurityHeaders(w)
 
-		// Check rate limiting (peer endpoints exempt — see peerEndpoints comment)
+		// Check rate limiting: peer endpoints against the per-sender peer
+		// limit, everything else against the client limit and the node-wide
+		// ceiling (see the peerEndpoints comment).
 		clientAddr, _ := sm.trustedProxies.clientAddr(r)
-		if !peerEndpoints[r.URL.Path] {
+		if peerEndpoints[r.URL.Path] {
+			if sm.peerRateLimiter.Allow(clientAddr) != LimitAllowed {
+				sm.metrics.peerRateLimitedRequests.Inc()
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "Peer rate limit exceeded", http.StatusTooManyRequests)
+				return
+			}
+		} else {
 			switch sm.rateLimiter.Allow(clientAddr) {
 			case LimitClient:
 				sm.metrics.rateLimitedRequests.Inc()
@@ -144,6 +175,9 @@ func (sm *SecurityMiddleware) MaxRequestSize() int64 {
 func (sm *SecurityMiddleware) Close() {
 	if sm.rateLimiter != nil {
 		sm.rateLimiter.Close()
+	}
+	if sm.peerRateLimiter != nil {
+		sm.peerRateLimiter.Close()
 	}
 }
 

@@ -35,6 +35,8 @@ func newPublicTestServer(t *testing.T) (*HTTPServer, *cluster.ClusterNode, func(
 
 	securityMW := node.NewSecurityMiddleware(node.SecurityConfig{
 		RateLimit:      node.RateLimiterConfig{PerClientRate: 1000, PerClientBurst: 2000, GlobalRate: 100000, GlobalBurst: 200000},
+		PeerRate:       100000,
+		PeerBurst:      200000,
 		MaxRequestSize: 10 * 1024 * 1024,
 	})
 

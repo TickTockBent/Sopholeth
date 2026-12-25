@@ -107,12 +107,62 @@ spreading requests over many addresses or prefixes gains nothing past it. A
 client over its own limit does not use up the node-wide limit. Both refuse
 with `429` and `Retry-After: 1`; they are counted separately in
 `http_rate_limited_requests_total` and
-`http_global_rate_limited_requests_total`. Peer gossip and bootstrap are not
-rate-limited.
+`http_global_rate_limited_requests_total`.
 
 The node keeps at most 65,536 client entries (about 10 MiB), evicting the
 least recently used. An evicted client starts again with a full allowance;
 eviction never refuses a request.
+
+#### Peer gossip and bootstrap
+
+`/v1/gossip/message` and `/v1/bootstrap` have a limit of their own: each
+sender gets twice `NODE_GLOBAL_RATE_LIMIT` requests per second (4,000 by
+default), with a burst of twice that. There is no setting for it. A sender is
+counted like a client (one IPv4 address or one IPv6 `/64`, read through a
+[trusted proxy](#trusted-proxies) the same way), and anyone who can reach
+the path is a sender: the limit does not tell peers from other sources. A
+refused request gets `429` and `Retry-After: 1` and is counted in
+`http_peer_rate_limited_requests_total`.
+
+The peer limit and the client limits share nothing. Gossip uses none of a
+sender's client allowance and none of the node-wide limit, and client
+requests use none of a sender's peer allowance. There is no node-wide limit
+on peer requests. The node keeps at most 65,536 sender entries, separately
+from the client entries and evicted the same way.
+
+The size comes from what one peer can legitimately send another. In an
+enclave where each node has at most 10 replication peers, nodes do not
+forward each other's writes, and one peer sends another:
+
+- one `PUT` for each client write it accepted, so at most its own
+  node-wide limit per second;
+- one `ACK` for each write the other node originated, so at most that node's
+  node-wide limit per second;
+- `PING`, `PONG` and `SYNC` messages, a few every 30 seconds.
+
+With the same `NODE_GLOBAL_RATE_LIMIT` on both nodes, that stays under twice
+the limit. Limits of this size assume:
+
+- **Similar settings on peers.** A peer whose own node-wide limit is more
+  than twice this node's can send more writes than this node admits.
+- **One address per peer.** Peers that reach a node through one address (a
+  NAT, a Docker bridge gateway when traffic enters through a published port,
+  or a trusted proxy that passes no client address) share one sender entry
+  and one allowance.
+- **No forwarding.** With more than 10 replication peers, each node also
+  forwards other nodes' writes to about √N peers. If every node in the
+  enclave were writing at its node-wide limit at once, one peer could then
+  send another about ⌈√N⌉ + 1 times that limit, which is more than this
+  limit admits (N = 11 gives 5 times). Below that extreme a large enclave
+  stays inside it.
+
+A sender over the limit loses the refused messages: gossip sends are not
+retried. A refused `PUT` is a missed replica, a refused `ACK` can turn a
+`201` into a `202`, and a refused `PING` or `PONG` counts as a failed health
+check. A peer whose health check is refused in three consecutive 30-second
+rounds is evicted, like an unreachable one, and returns only when bootstrap
+or a peer announcement adds it again. Watch `http_peer_rate_limited_requests_total` on the
+receiving node and `gossip_ping_failures_total` on the sender.
 
 ### Connection limits and timeouts
 
@@ -157,8 +207,8 @@ consequences:
   above the number of upstream connections the proxy may open. With
   `NODE_TRUST_PROXY=true`, direct clients at private addresses are exempt from
   the per-client cap too.
-- Peers are not exempt, unlike with rate limits: when a connection is
-  accepted nothing distinguishes a peer from any other source. The per-client
+- Peers get no separate cap here, unlike with rate limits: when a connection
+  is accepted nothing distinguishes a peer from any other source. The per-client
   default leaves room for peer gossip and for several clients or nodes behind
   one address. Raise it for a load generator or many nodes behind one
   address.

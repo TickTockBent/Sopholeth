@@ -86,6 +86,33 @@ exception above) can set `CF-Connecting-IP` itself and choose its rate-limit
 bucket. It is still subject to the node-wide limit and the nginx limits.
 Closing it needs the Docker upgrade or an nginx check of the tunnel source.
 
+### Peer gossip rate limit
+
+`/v1/gossip/message` and `/v1/bootstrap` are publicly routed on the roots,
+and the roots run without `NODE_CLUSTER_SECRET`, so they accept gossip from
+any sender. These paths do not pass the client limits above. Each sender has
+a separate limit instead:
+
+1. A sender is attributed exactly as a visitor is: by `CF-Connecting-IP`, as
+   rewritten by nginx. Each root reaches the others through Cloudflare from
+   its own egress address, so each root is one sender. Any other source that
+   posts to these paths is a sender too, with its own allowance.
+2. Each sender gets twice the node-wide limit: 4,000 requests per second
+   with a burst of 8,000 at the default `NODE_GLOBAL_RATE_LIMIT` of 2,000.
+   The roots set no rate variables, so that is their limit. There is no
+   separate setting; see
+   [peer gossip and bootstrap](configuration.md#peer-gossip-and-bootstrap)
+   for how the size was chosen and what it assumes.
+3. A refused request gets `429` with `Retry-After: 1` and is counted in
+   `http_peer_rate_limited_requests_total`. Gossip does not use the
+   node-wide limit, and there is no node-wide limit on gossip.
+
+Keep `NODE_GLOBAL_RATE_LIMIT` the same on all roots: a root with a much
+higher limit than its peers can send them more than they admit. Anything
+that shares a root's egress address shares that root's sender allowance. The
+known gap above applies here as well: a LAN peer that reaches `18080`
+directly can choose its sender entry.
+
 ## Create and back up the intended authority on Kraid
 
 Initialization, the restored-backup check, first publication, full encrypted

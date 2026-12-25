@@ -83,6 +83,8 @@ func newSubstrateHTTPServerWithTree(t *testing.T, replicationFactor int, writeTi
 
 	securityMW := node.NewSecurityMiddleware(node.SecurityConfig{
 		RateLimit:      node.RateLimiterConfig{PerClientRate: 1000, PerClientBurst: 2000, GlobalRate: 100000, GlobalBurst: 200000},
+		PeerRate:       100000,
+		PeerBurst:      200000,
 		MaxRequestSize: 10 * 1024 * 1024,
 	})
 	server := &HTTPServer{
@@ -374,6 +376,8 @@ func TestWSRejectIfTransient(t *testing.T) {
 
 	securityMW := node.NewSecurityMiddleware(node.SecurityConfig{
 		RateLimit:      node.RateLimiterConfig{PerClientRate: 1000, PerClientBurst: 2000, GlobalRate: 100000, GlobalBurst: 200000},
+		PeerRate:       100000,
+		PeerBurst:      200000,
 		MaxRequestSize: 10 * 1024 * 1024,
 	})
 	defer securityMW.Close()

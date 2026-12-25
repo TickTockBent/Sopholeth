@@ -157,6 +157,8 @@ func TestSpoofedForwardingHeadersDoNotEarnBuckets(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			sm := NewSecurityMiddleware(SecurityConfig{
 				RateLimit:      testLimiterConfig(1, 5),
+				PeerRate:       1000,
+				PeerBurst:      1000,
 				MaxRequestSize: 1024,
 				TrustedProxies: mustTrust(t, "true"),
 			})
@@ -196,6 +198,8 @@ func TestSpoofedForwardingHeadersDoNotEarnBuckets(t *testing.T) {
 func TestMiddlewareReportsGlobalCeiling(t *testing.T) {
 	sm := NewSecurityMiddleware(SecurityConfig{
 		RateLimit:      RateLimiterConfig{PerClientRate: 100, PerClientBurst: 100, GlobalRate: 1, GlobalBurst: 2},
+		PeerRate:       1000,
+		PeerBurst:      1000,
 		MaxRequestSize: 1024,
 	})
 	defer sm.Close()
