@@ -437,22 +437,23 @@ func main() {
 		cancel()
 	}
 
+	// Register for signals before the server takes its first request, in
+	// either mode. Room for two: the first starts shutdown and the second
+	// ends the process without waiting for it.
+	sigChan := make(chan os.Signal, 2)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+
 	if mcpMode {
 		// MCP drives lifecycle: when the host closes stdin, we shut down.
 		// SIGINT/SIGTERM are still honoured as a belt-and-braces fallback.
+		mcpCtx, mcpCancel := context.WithCancel(context.Background())
+		defer mcpCancel()
+		go handleShutdownSignals(sigChan, mcpCancel, os.Exit)
+
 		go func() {
 			if err := httpServer.Serve(listener); err != http.ErrServerClosed {
 				logging.Warn("HTTP server error: %v", err)
 			}
-		}()
-
-		sigChan := make(chan os.Signal, 1)
-		signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-		mcpCtx, mcpCancel := context.WithCancel(context.Background())
-		defer mcpCancel()
-		go func() {
-			<-sigChan
-			mcpCancel()
 		}()
 
 		srv := mcprpc.NewServer(clusterNode, os.Stdin, os.Stdout, minTTL, maxTTL)
@@ -468,26 +469,35 @@ func main() {
 	// returns as soon as Shutdown closes the listener, before the drain and
 	// the cluster cleanup have run, so main waits for shutdownDone; returning
 	// from main earlier would cut in-flight requests off mid-drain (#151).
-	// A second signal skips the wait and exits at once.
-	sigChan := make(chan os.Signal, 2)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	shutdownDone := make(chan struct{})
-	go func() {
-		<-sigChan
-		go func() {
-			<-sigChan
-			logging.Warn("Second signal received; exiting without finishing shutdown.")
-			os.Exit(1)
-		}()
+	go handleShutdownSignals(sigChan, func() {
 		shutdown()
 		close(shutdownDone)
-	}()
+	}, os.Exit)
 
 	if err := httpServer.Serve(listener); err != http.ErrServerClosed {
 		log.Fatalf("HTTP server error: %v", err)
 	}
 	<-shutdownDone
 	logging.Info("Shutdown complete.")
+}
+
+// forcedExitCode is the process exit status when a second signal cuts
+// shutdown short.
+const forcedExitCode = 1
+
+// handleShutdownSignals waits for a signal and runs beginShutdown. A second
+// signal, at any point after the first, calls exit with forcedExitCode
+// without waiting for the shutdown to finish, so an operator is never left
+// with a process that ignores signals while it drains.
+func handleShutdownSignals(signals <-chan os.Signal, beginShutdown func(), exit func(int)) {
+	<-signals
+	go func() {
+		<-signals
+		logging.Warn("Second signal received; exiting without finishing shutdown.")
+		exit(forcedExitCode)
+	}()
+	beginShutdown()
 }
 
 // envInt reads an environment variable as int with a default fallback.

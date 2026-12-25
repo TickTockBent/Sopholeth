@@ -252,6 +252,13 @@
   cluster were never stopped. `main` now waits for the whole shutdown
   sequence before logging "Shutdown complete." and exiting. A second signal
   exits at once. MCP mode already waited.
+- Exit on a second signal in MCP mode too (#177). A standalone node already
+  exited at once, with status 1, when a second SIGINT or SIGTERM arrived
+  during shutdown. An MCP node (`--mcp`) took the first signal and ignored
+  every later one, so it could not be interrupted during the drain of up to
+  10 seconds. Both modes now share one handler. An MCP node also registers
+  for signals before its HTTP listener starts serving, not after. A test now
+  runs the real binary in both modes and checks the second signal.
 - Make `Protocol.Stop` wait for the gossip background work, and safe to call
   twice (#177). The health-check loop ignored `Stop` and ran until the
   context given to `Start` ended. Announcing a joined node to each peer ran
