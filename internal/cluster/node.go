@@ -103,7 +103,6 @@ type WriteOperation struct {
 	// Complete is closed once, by markComplete, when quorum is reached.
 	Complete   chan bool
 	signalOnce sync.Once
-	Error      error
 }
 
 // markComplete signals the write as quorum-reached at most once.
@@ -400,10 +399,7 @@ func (cn *ClusterNode) Put(ctx context.Context, key string, data []byte, ttl tim
 	select {
 	case <-writeOp.Complete:
 		// countAckLocked removed the write when it counted the last ACK.
-		cn.writesMutex.RLock()
-		err := writeOp.Error
-		cn.writesMutex.RUnlock()
-		return err
+		return nil
 	case <-time.After(cn.writeTimeout):
 		if cn.removePendingWrite(msg.MessageID, writeOp) {
 			return nil // the last ACK was counted as the timeout fired

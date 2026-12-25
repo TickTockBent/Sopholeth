@@ -35,6 +35,11 @@
   context value, `MemoryStore.GetStats`), close the WebSocket heartbeat stop
   channel with `sync.Once` instead of recovering from a double close, and
   correct a stale comment in the dashboard orchestrator (CLO-719).
+- Remove two more pieces of code nothing read (#177): the message handler
+  `HTTPTransport` stored and never called (inbound gossip arrives through the
+  node's HTTP server; `SetMessageHandler` stays as a no-op because the
+  `Transport` interface has it), and `WriteOperation.Error`, which nothing
+  ever set.
 
 ### HTTP ingress
 

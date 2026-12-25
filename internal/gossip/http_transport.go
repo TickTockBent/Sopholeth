@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sync"
 	"time"
 
 	"sopholeth/internal/endpoint"
@@ -160,14 +159,12 @@ const replayableRequestHeader = "Idempotency-Key"
 
 // HTTPTransport implements gossip communication over HTTP
 type HTTPTransport struct {
-	localNode      *Node
-	messageHandler func(*Message) error
+	localNode *Node
 	// client is verified by endpoint.Client once, when the transport is built
 	// or reconfigured, and reused by every Send. Re-verifying per send would
 	// inspect the transport while concurrent sends initialize it (#285).
 	client        *http.Client
 	clusterSecret string
-	mu            sync.RWMutex
 }
 
 // NewHTTPTransport creates a new HTTP-based transport.
@@ -294,9 +291,7 @@ func (t *HTTPTransport) Send(ctx context.Context, node *Node, msg *Message) erro
 	return nil
 }
 
-// SetMessageHandler sets the handler for incoming messages
-func (t *HTTPTransport) SetMessageHandler(handler func(*Message) error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.messageHandler = handler
-}
+// SetMessageHandler does nothing. Inbound gossip reaches the node through its
+// HTTP server (/v1/gossip/message), not through this transport, which only
+// sends. The method remains because Transport requires it.
+func (t *HTTPTransport) SetMessageHandler(func(*Message) error) {}
