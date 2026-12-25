@@ -413,9 +413,9 @@ func TestSyncDoesNotAmplifyPropagatedInfo(t *testing.T) {
 	}
 }
 
-func TestSyncSkipsSelf(t *testing.T) {
-	// If a SYNC arrives with our own NodeInfo, we should ignore it
-	// (don't add ourselves as a peer).
+func TestSyncNamingSelfIsRefused(t *testing.T) {
+	// A SYNC that carries this node's own ID is refused like any other
+	// record the node will not keep, and adds nothing (#211).
 	p, _ := newTestProtocol() // local node ID is "local"
 
 	syncMsg := &Message{
@@ -423,11 +423,11 @@ func TestSyncSkipsSelf(t *testing.T) {
 		From:      "some-peer",
 		Timestamp: time.Now(),
 		MessageID: "sync-3",
-		NodeInfo:  &Node{ID: "local", Address: "localhost", Port: 9090, HTTPPort: 8080, Enclave: "default"},
+		NodeInfo:  &Node{ID: "local", Address: "elsewhere", Port: 9090, HTTPPort: 8080, Enclave: "default"},
 	}
 
-	if err := p.handleSync(syncMsg); err != nil {
-		t.Fatalf("handleSync error: %v", err)
+	if err := p.handleSync(syncMsg); !errors.Is(err, ErrMalformedPeerRecord) {
+		t.Fatalf("handleSync error = %v, want ErrMalformedPeerRecord", err)
 	}
 
 	if len(p.GetPeers()) != 0 {

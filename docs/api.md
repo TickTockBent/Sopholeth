@@ -244,9 +244,27 @@ sent it:
   from before this rule may still forward such a key; it is refused like any
   other malformed PUT;
 - node IDs and an advertised peer record (`from`, `to`, and the strings in
-  `node_info`) that together exceed 8 KiB.
+  `node_info`) that together exceed 8 KiB;
+- a `SYNC` or `SYNC_REQUEST` whose `node_info` is not a peer record the node
+  would keep. `/v1/bootstrap` refuses the same records in a bootstrap
+  request, with the same message. A record is refused when:
+  - `id` is empty, longer than 128 bytes, or this node's own ID;
+  - `enclave` is longer than 128 bytes (empty means `default`);
+  - `id`, `enclave`, `address` or `http_origin` holds a control character;
+  - `inbound` is anything but `true`, `false` or empty;
+  - `port` (legacy, unused) is outside 0 to 65535;
+  - with `http_origin`: it is longer than 300 bytes or is not an HTTP or
+    HTTPS origin without credentials, path or query, or `http_port` is
+    outside 0 to 65535;
+  - without `http_origin`: `address` is empty, longer than 253 bytes or not
+    a host, or `http_port` is outside 1 to 65535;
+  - the origin it gives is this node's own advertised origin.
 
-`/v1/gossip/message` answers these `400`, and a body over the
+A well-formed record can still go unstored when the receiving node's
+[peer table is full](architecture.md#peer-table-bounds); that is not an
+error and the request is answered as usual.
+
+`/v1/gossip/message` and `/v1/bootstrap` answer these `400`, and a body over the
 [gossip body limit](configuration.md#storage-and-replication) `413`. The same
 message in a WebSocket frame is dropped and the connection stays open. A
 refused message is not stored, acknowledged, forwarded or sent to attached

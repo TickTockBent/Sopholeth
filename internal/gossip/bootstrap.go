@@ -102,16 +102,30 @@ func (p *Protocol) Bootstrap(ctx context.Context, seedNodes []string) error {
 		}
 		successfulSeeds++
 
+		// The seed's own record is the first one listed at the origin this
+		// node dialled. Only that one is taken as a seed; the rest of the
+		// answer is referrals like any other.
+		seedRecordTaken := false
 		for _, peer := range peers {
+			// A seed lists the joiner it has just stored.
 			if peer == nil || peer.ID == p.localNode.ID {
 				continue
 			}
 			if _, dup := seen[peer.ID]; dup {
 				continue
 			}
-			if p.addPeer(peer) {
+			source := peerSourceReferral
+			if !seedRecordTaken {
+				if peerOrigin, err := peer.Origin(); err == nil && peerOrigin == seed {
+					source, seedRecordTaken = peerSourceSeed, true
+				}
+			}
+			switch admission, err := p.admitPeer(peer, source); admission {
+			case peerAdded, peerKnown:
 				seen[peer.ID] = struct{}{}
 				logging.Info("[%s] Discovered peer %s via bootstrap", p.localNode.ID, peer.ID)
+			case peerRefusedMalformed:
+				logging.Debug("[%s] Ignored a peer listed by %s: %v", p.localNode.ID, seed, err)
 			}
 		}
 	}
@@ -187,14 +201,13 @@ func (p *Protocol) sendBootstrapRequest(ctx context.Context, seedAddr string, re
 	return bootstrapResp.Peers, nil
 }
 
-// HandleBootstrap processes incoming bootstrap requests
-func (p *Protocol) HandleBootstrap(req *BootstrapRequest) *BootstrapResponse {
-	// Create node info from request
+// PeerRecord is the peer record a bootstrap request advertises.
+func (req *BootstrapRequest) PeerRecord() *Node {
 	enclave := req.Enclave
 	if enclave == "" {
 		enclave = "default"
 	}
-	newNode := &Node{
+	return &Node{
 		ID:         NodeID(req.NodeID),
 		Address:    req.Address,
 		Port:       req.GossipPort,
@@ -203,17 +216,28 @@ func (p *Protocol) HandleBootstrap(req *BootstrapRequest) *BootstrapResponse {
 		Enclave:    enclave,
 		Inbound:    req.Inbound,
 	}
+}
+
+// HandleBootstrap processes incoming bootstrap requests
+func (p *Protocol) HandleBootstrap(req *BootstrapRequest) *BootstrapResponse {
+	newNode := req.PeerRecord()
 
 	// Do not acknowledge or propagate a rejected route advertisement.
-	if !p.addPeer(newNode) {
+	admission, _ := p.admitPeer(newNode, peerSourceReferral)
+	switch admission {
+	case peerRefusedMalformed, peerRefusedConflict:
 		return &BootstrapResponse{Success: false}
+	case peerAdded:
+		logging.Info("[%s] Node %s joined via bootstrap", p.localNode.ID, req.NodeID)
+		// Tell the existing peers about the new node, once: a repeated
+		// request for a record the table already holds, or one refused for
+		// want of room, starts no sends.
+		p.spawn(func() { p.notifyPeersAboutNewNode(newNode) })
 	}
-	logging.Info("[%s] Node %s joined via bootstrap", p.localNode.ID, req.NodeID)
 
-	// Notify all existing peers about the new node
-	// This ensures all nodes know about each other
-	p.spawn(func() { p.notifyPeersAboutNewNode(newNode) })
-
+	// A requester that was not stored because the table is full still gets
+	// the peer list, so it can reach the rest of the mesh. It announces
+	// itself again with its topology requests.
 	// Include self in the peers list — it's how the joiner learns about
 	// this seed. The caller's bootstrap loop dedupes peers by NodeID across
 	// multiple seeds and filters its own ID, so this is safe and necessary

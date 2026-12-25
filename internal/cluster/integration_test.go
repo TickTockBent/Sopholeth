@@ -103,6 +103,10 @@ func makeBootstrapHandler(cn *ClusterNode) http.HandlerFunc {
 			return
 		}
 
+		if err := cn.ValidateBootstrapRequest(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		resp := cn.HandleBootstrap(&req)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(resp)

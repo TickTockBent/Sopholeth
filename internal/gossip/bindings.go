@@ -25,6 +25,8 @@ func (p *Protocol) SetRootBindings(bindings map[NodeID]PeerBinding) {
 			oldOrigin, _ := peer.Origin()
 			updated.HTTPOrigin, updated.Enclave = binding.Origin, binding.Enclave
 			p.peers[id] = &updated
+			// A signed root uses no unverified slot.
+			delete(p.unverifiedReferrals, id)
 			if oldOrigin != binding.Origin {
 				delete(p.peerFailures, id)
 			}
