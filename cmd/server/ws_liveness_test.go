@@ -424,6 +424,16 @@ var unattachedCases = []unattachedCase{
 		wantCloseCodes: []int{gws.CloseUnsupportedData},
 	},
 	{
+		// #178: refused by HandleHello and closed like a malformed hello.
+		name:        "hello with an empty node ID",
+		treeOptions: func(o *tree.Options) { o.HelloTimeout = longHelloTimeout },
+		act: func(t *testing.T, peer *rawWSPeer) {
+			peer.read(false)
+			peer.sendHello(t, "")
+		},
+		wantCloseCodes: []int{gws.CloseUnsupportedData},
+	},
+	{
 		name:        "immediate close after upgrade",
 		treeOptions: func(o *tree.Options) { o.HelloTimeout = longHelloTimeout },
 		act: func(t *testing.T, peer *rawWSPeer) {

@@ -92,22 +92,35 @@ type GoodbyePayload struct {
 	AlternativeParents []AlternativeParent `json:"alternative_parents"`
 }
 
-// gossipTypeFor maps an internal MessageType to its on-wire AttachmentType.
-func gossipTypeFor(t gossip.MessageType) AttachmentType {
+// gossipTypeFor maps an internal MessageType to its on-wire AttachmentType
+// and reports whether there is one. A type with no mapping is never sent
+// under another type's envelope: the sender refuses it and the receiver
+// drops a frame that carries it (#178).
+func gossipTypeFor(t gossip.MessageType) (AttachmentType, bool) {
 	switch t {
 	case gossip.MessageTypePut:
-		return AttachmentTypePut
+		return AttachmentTypePut, true
 	case gossip.MessageTypeAck:
-		return AttachmentTypeAck
+		return AttachmentTypeAck, true
 	case gossip.MessageTypePing:
-		return AttachmentTypePing
+		return AttachmentTypePing, true
 	case gossip.MessageTypePong:
-		return AttachmentTypePong
+		return AttachmentTypePong, true
 	case gossip.MessageTypeSync, gossip.MessageTypeSyncRequest:
-		return AttachmentTypeTopologySync
+		return AttachmentTypeTopologySync, true
 	default:
-		return AttachmentTypePut
+		return "", false
 	}
+}
+
+// isLifecycleType reports whether the AttachmentType is one of the
+// attachment handshake types, which carry their own payloads.
+func isLifecycleType(t AttachmentType) bool {
+	switch t {
+	case AttachmentTypeHello, AttachmentTypeWelcome, AttachmentTypeGoodbye:
+		return true
+	}
+	return false
 }
 
 // isGossipType reports whether the AttachmentType carries a gossip Message

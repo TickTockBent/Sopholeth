@@ -175,6 +175,11 @@ type Manager struct {
 	// wiring its own OnMessage.
 	parentDispatch func(*gossip.Message)
 
+	// afterWelcome, when set, runs in attach between the welcome arriving
+	// and conn becoming the parent. Tests use it to close the connection or
+	// deliver a goodbye at exactly that point. Set it before any attach.
+	afterWelcome func(*ws.Connection)
+
 	stopOnce sync.Once
 	// stopping is set under mu, and goTracked checks it under mu before
 	// wg.Add, so no goroutine is added to wg once Stop has begun waiting.
@@ -299,7 +304,33 @@ func (m *Manager) SetParentDispatch(fn func(*gossip.Message)) {
 // registers a close handler that removes the child from the map, then starts
 // the liveness heartbeat on the connection. On reject (capacity, attachments
 // disabled) it sends a goodbye-with-alternatives and closes the connection
-// shortly afterward; a rejected connection gets no heartbeat.
+// shortly afterward; a rejected connection gets no heartbeat. It reports
+// whether conn is an attached child when it returns.
+//
+// Three hellos get special treatment (#178):
+//
+// An empty node ID is refused and the connection closed with 1003, the way a
+// hello that does not decode is. The children map is keyed by node ID and
+// BroadcastToChildren matches a write's origin against it, so "" is not a
+// usable name.
+//
+// A hello on a connection that is already a child is ignored, whatever it
+// says: one connection is one child for its whole life, and a second hello
+// does not rename it, send another welcome or register it twice.
+//
+// A hello that names a node ID another connection already holds replaces
+// that connection: the newcomer becomes the child and the older connection is
+// closed (1000, "replaced") and joined. A node ID is a label the node chose,
+// not a credential, and nothing here can tell which of two connections
+// "really" is that node. The common honest case decides the policy: a
+// transient whose path to its parent died without a close frame redials and
+// says hello again, while the substrate still holds the dead socket until
+// its heartbeat gives up on it (ws.SilentPeerTimeout). Refusing the newcomer
+// would turn a healthy transient away from its own parent for that long;
+// replacing gives it its place back at once and frees the dead socket. A
+// replacement keeps the child count the same, so it is allowed at capacity.
+// Two live nodes configured with one ID will keep displacing each other; each
+// is told why in its close reason.
 func (m *Manager) HandleHello(conn *ws.Connection, hello *ws.HelloPayload) bool {
 	// Normalize empty enclave to "default" so the BroadcastToChildren
 	// enclave filter cannot be bypassed by a hello that omits the field
@@ -316,24 +347,66 @@ func (m *Manager) HandleHello(conn *ws.Connection, hello *ws.HelloPayload) bool 
 		conn.Close(1001, "shutting down")
 		return false
 	}
-	if m.opts.MaxChildren == 0 {
+	for attachedID, attached := range m.children {
+		if attached == conn {
+			m.mu.Unlock()
+			logging.Debug("Ignoring repeated hello (as %s) on the connection already attached as %s", hello.NodeID, attachedID)
+			return true
+		}
+	}
+	if hello.NodeID == "" {
 		m.mu.Unlock()
-		logging.Info("Rejecting attachment from %s: attachments disabled (MaxChildren=0)", hello.NodeID)
-		m.sendRedirect(conn, hello.Enclave, "at capacity")
+		logging.Warn("Rejecting attachment: hello has an empty node ID")
+		conn.Close(1003, "bad hello")
 		return false
 	}
-	if m.opts.MaxChildren > 0 && len(m.children) >= m.opts.MaxChildren {
-		count := len(m.children)
+	if conn.IsClosed() {
+		// Already torn down (the no-hello watchdog, or the peer hanging up)
+		// with this hello still in flight. Registering it would at best add
+		// a child that is removed again at once, and at worst displace a
+		// live one.
 		m.mu.Unlock()
-		logging.Info("Rejecting attachment from %s: at capacity (%d/%d)", hello.NodeID, count, m.opts.MaxChildren)
-		m.sendRedirect(conn, hello.Enclave, "at capacity")
+		logging.Debug("Ignoring hello from %s on a closed connection", hello.NodeID)
 		return false
+	}
+	displaced := m.children[hello.NodeID]
+	if displaced == nil {
+		if m.opts.MaxChildren == 0 {
+			m.mu.Unlock()
+			logging.Info("Rejecting attachment from %s: attachments disabled (MaxChildren=0)", hello.NodeID)
+			m.sendRedirect(conn, hello.Enclave, "at capacity")
+			return false
+		}
+		if m.opts.MaxChildren > 0 && len(m.children) >= m.opts.MaxChildren {
+			count := len(m.children)
+			m.mu.Unlock()
+			logging.Info("Rejecting attachment from %s: at capacity (%d/%d)", hello.NodeID, count, m.opts.MaxChildren)
+			m.sendRedirect(conn, hello.Enclave, "at capacity")
+			return false
+		}
 	}
 	m.children[hello.NodeID] = conn
 	count := len(m.children)
+	if displaced != nil {
+		// Counted under mu with stopping false, like goTracked, so Stop
+		// waits for the displaced connection to be closed and joined.
+		m.wg.Add(1)
+	}
+	// Under mu, so that the origin check in BroadcastToChildren never sees
+	// a registered child without its ID and enclave.
+	conn.SetRemote(hello.NodeID, hello.Enclave)
 	m.mu.Unlock()
 
-	conn.SetRemote(hello.NodeID, hello.Enclave)
+	if displaced != nil {
+		logging.Info("Transient %s attached again on a new connection; closing the one it replaces", hello.NodeID)
+		// In its own goroutine: Close can wait out a write timeout on a dead
+		// socket, and the newcomer's welcome should not wait with it.
+		go func() {
+			defer m.wg.Done()
+			displaced.Close(1000, "replaced")
+			displaced.Wait()
+		}()
+	}
 
 	peers := m.gossip.GetPeers()
 	topology := buildWelcomeTopology(peers, m.local)
@@ -347,13 +420,21 @@ func (m *Manager) HandleHello(conn *ws.Connection, hello *ws.HelloPayload) bool 
 
 	nodeID := hello.NodeID
 	conn.AddCloseHandler(func(int, string) {
+		// Compare the connection, not only the ID: a connection that was
+		// replaced must not remove its replacement.
 		m.mu.Lock()
-		if cur, ok := m.children[nodeID]; ok && cur == conn {
+		current, registered := m.children[nodeID]
+		removed := registered && current == conn
+		if removed {
 			delete(m.children, nodeID)
 		}
 		remaining := len(m.children)
 		m.mu.Unlock()
-		logging.Info("Transient %s detached (%d remaining)", nodeID, remaining)
+		if removed {
+			logging.Info("Transient %s detached (%d remaining)", nodeID, remaining)
+		} else {
+			logging.Debug("Replaced connection of transient %s closed (%d children)", nodeID, remaining)
+		}
 	})
 
 	// Liveness (#140): from here the substrate pings the child and drops it
@@ -464,12 +545,13 @@ func (m *Manager) superviseParent(conn *ws.Connection) {
 }
 
 // Attach completes the hello/welcome handshake from the transient side over
-// conn. On success the connection becomes the active parent; on timeout or
-// goodbye-during-handshake it returns an error and conn is left untouched
-// (the caller decides whether to close it).
+// conn. On success the connection becomes the active parent; on timeout, or
+// a goodbye or close during the handshake, it returns an error and conn is
+// left for the caller to close. A connection that has already closed is
+// never made the parent.
 //
-// After Attach returns successfully it installs long-lived goodbye and
-// close handlers that fire reattach when the parent goes away.
+// Once Attach has returned successfully, a goodbye from the parent or the
+// loss of the connection starts the reattach loop.
 func (m *Manager) Attach(ctx context.Context, conn *ws.Connection) (*ws.WelcomePayload, error) {
 	return m.attach(ctx, conn, AttachTimeout)
 }
@@ -483,21 +565,47 @@ func (m *Manager) attach(ctx context.Context, conn *ws.Connection, timeout time.
 		HTTPOrigin:   m.local.HTTPOrigin,
 		Capabilities: ws.Capabilities{Inbound: string(m.opts.Inbound)},
 	}
-	// Install the temporary handlers BEFORE sending hello — a fast substrate
-	// can answer with welcome before SendAttachment returns, and missing the
-	// event causes the select below to wait the full timeout.
+	// One goodbye handler and one close handler serve the connection for its
+	// whole life, installed BEFORE sending hello: a fast substrate can
+	// answer with welcome before SendAttachment returns. What they do
+	// depends on activated, which is guarded by m.mu and set in the same
+	// critical section that makes conn the parent. Before that a goodbye or
+	// close fails the handshake; from then on it clears the parent and
+	// starts the reattach loop.
+	//
+	// There used to be a temporary pair for the handshake and a long-lived
+	// pair installed after the temporary one was removed. A close that
+	// landed between the two ran no handler at all, which left m.parent
+	// pointing at a dead connection with nothing to start a reattach, and a
+	// goodbye that landed there lost its alternatives (#178). With one pair
+	// and one flag there is no in-between: a close or goodbye is seen either
+	// before activation, and then activation is refused below, or after it.
+	var (
+		activated          bool
+		closedInHandshake  bool
+		goodbyeInHandshake *ws.GoodbyePayload
+	)
 	welcomeCh := make(chan *ws.WelcomePayload, 1)
 	rejectedCh := make(chan struct{}, 1)
+	signalRejected := func() {
+		select {
+		case rejectedCh <- struct{}{}:
+		default:
+		}
+	}
 	removeAttach := conn.AddAttachmentHandler(func(msg *ws.AttachmentMessage) {
 		switch msg.Type {
 		case ws.AttachmentTypeWelcome:
+			m.mu.Lock()
+			handshakeOver := activated
+			m.mu.Unlock()
+			if handshakeOver {
+				return
+			}
 			var w ws.WelcomePayload
 			if err := json.Unmarshal(msg.Payload, &w); err != nil {
 				logging.Warn("Welcome payload decode failed: %v", err)
-				select {
-				case rejectedCh <- struct{}{}:
-				default:
-				}
+				signalRejected()
 				return
 			}
 			select {
@@ -505,18 +613,53 @@ func (m *Manager) attach(ctx context.Context, conn *ws.Connection, timeout time.
 			default:
 			}
 		case ws.AttachmentTypeGoodbye:
-			select {
-			case rejectedCh <- struct{}{}:
-			default:
+			var goodbye ws.GoodbyePayload
+			decodeErr := json.Unmarshal(msg.Payload, &goodbye)
+			m.mu.Lock()
+			if !activated {
+				if decodeErr == nil {
+					goodbyeInHandshake = &goodbye
+				}
+				m.mu.Unlock()
+				signalRejected()
+				return
 			}
+			// The identity guard prevents a stale handler (from a
+			// connection that was replaced by a successful reattach) from
+			// clobbering the active parent.
+			if m.parent != conn || decodeErr != nil {
+				m.mu.Unlock()
+				return
+			}
+			m.parent = nil
+			m.mu.Unlock()
+			logging.Info("Substrate sent goodbye: %s (%d alternatives)", goodbye.Reason, len(goodbye.AlternativeParents))
+			m.triggerReattach(goodbye.AlternativeParents)
 		}
 	})
 	removeClose := conn.AddCloseHandler(func(int, string) {
-		select {
-		case rejectedCh <- struct{}{}:
-		default:
+		m.mu.Lock()
+		if !activated {
+			closedInHandshake = true
+			m.mu.Unlock()
+			signalRejected()
+			return
 		}
+		if m.parent != conn {
+			m.mu.Unlock()
+			return
+		}
+		m.parent = nil
+		m.mu.Unlock()
+		logging.Warn("Substrate attachment to %s lost", conn.RemoteNodeID())
+		m.triggerReattach(nil)
 	})
+	// A failed handshake leaves conn to the caller, without these handlers.
+	abandon := func(err error) (*ws.WelcomePayload, error) {
+		removeAttach()
+		removeClose()
+		return nil, err
+	}
 
 	// Install the parent-dispatch handler before sending hello. The WS
 	// readLoop is single-threaded and processes frames in order, so once
@@ -531,37 +674,55 @@ func (m *Manager) attach(ctx context.Context, conn *ws.Connection, timeout time.
 	}
 
 	if err := conn.SendAttachment(ws.AttachmentTypeHello, hello); err != nil {
-		removeAttach()
-		removeClose()
-		return nil, err
+		return abandon(err)
 	}
 
 	var welcome *ws.WelcomePayload
 	select {
 	case welcome = <-welcomeCh:
 	case <-rejectedCh:
-		removeAttach()
-		removeClose()
-		return nil, errors.New("substrate attachment failed (goodbye or close)")
+		// A welcome may be waiting as well, if the goodbye or close came
+		// right behind it. Take it, so that case is always handled the same
+		// way below, whichever channel the select happened to pick.
+		select {
+		case welcome = <-welcomeCh:
+		default:
+			return abandon(errors.New("substrate attachment failed (goodbye or close)"))
+		}
 	case <-time.After(timeout):
-		removeAttach()
-		removeClose()
-		return nil, errors.New("substrate attachment timed out")
+		return abandon(errors.New("substrate attachment timed out"))
 	case <-ctx.Done():
-		removeAttach()
-		removeClose()
-		return nil, ctx.Err()
+		return abandon(ctx.Err())
 	}
-	removeAttach()
-	removeClose()
 
-	// parentDispatch was installed before SendAttachment to close the
-	// post-welcome dispatch race; nothing to wire here.
+	if m.afterWelcome != nil {
+		m.afterWelcome(conn)
+	}
+
+	// Activation. parentDispatch was installed before SendAttachment to
+	// close the post-welcome dispatch race; nothing to wire here.
 	m.mu.Lock()
 	if m.stopping.Load() {
 		m.mu.Unlock()
-		return nil, errors.New("tree manager stopping")
+		return abandon(errors.New("tree manager stopping"))
 	}
+	if goodbyeInHandshake != nil {
+		// Welcomed and then told to leave before we got here (a substrate
+		// that began shutting down, say). Keep what both frames offered for
+		// the reattach loop's cached layer, the goodbye's alternatives
+		// first, instead of dropping them with the failed handshake.
+		m.lastKnownAlts = mergeAlternatives(goodbyeInHandshake.AlternativeParents,
+			buildAltsFromTopology(welcome.Topology, string(m.local.ID), m.local.Enclave))
+		m.mu.Unlock()
+		return abandon(errors.New("substrate said goodbye right after welcome"))
+	}
+	if closedInHandshake || conn.IsClosed() {
+		// Never install a parent that is already dead. If its close handler
+		// has not run yet it will find activated false and do nothing more.
+		m.mu.Unlock()
+		return abandon(errors.New("substrate connection closed right after welcome"))
+	}
+	activated = true
 	m.parent = conn
 	m.role = RoleTransient
 	m.lastKnownAlts = buildAltsFromTopology(welcome.Topology, string(m.local.ID), m.local.Enclave)
@@ -569,53 +730,39 @@ func (m *Manager) attach(ctx context.Context, conn *ws.Connection, timeout time.
 	m.superviseParent(conn)
 	conn.SetRemote(welcome.YourPosition.ParentID, m.local.Enclave)
 
-	// Install long-lived handlers. The identity guards prevent a stale
-	// handler (from a connection that was replaced by a successful
-	// reattach) from clobbering the active parent.
-	conn.AddAttachmentHandler(func(msg *ws.AttachmentMessage) {
-		if msg.Type != ws.AttachmentTypeGoodbye {
-			return
-		}
-		m.mu.Lock()
-		stale := m.parent != conn
-		m.mu.Unlock()
-		if stale {
-			return
-		}
-		var p ws.GoodbyePayload
-		if err := json.Unmarshal(msg.Payload, &p); err == nil {
-			logging.Info("Substrate sent goodbye: %s (%d alternatives)", p.Reason, len(p.AlternativeParents))
-			m.mu.Lock()
-			m.parent = nil
-			m.mu.Unlock()
-			m.triggerReattach(p.AlternativeParents)
-		}
-	})
-	conn.AddCloseHandler(func(int, string) {
-		m.mu.Lock()
-		stale := m.parent != conn
-		m.mu.Unlock()
-		if stale {
-			return
-		}
-		logging.Warn("Substrate attachment to %s lost", conn.RemoteNodeID())
-		m.mu.Lock()
-		m.parent = nil
-		m.mu.Unlock()
-		m.triggerReattach(nil)
-	})
-
 	// Liveness, the transient's half (#140): ping the parent and drop it
 	// once ws.MaxMissedPongs pings in a row go unanswered, which fires the
 	// close handler above and so the reattach loop. Started here rather
 	// than by the callers so that every completed handshake gets one, the
-	// first Attach as well as a reattach, and after the close handler so a
-	// teardown is never missed.
+	// first Attach as well as a reattach. The close handler has been in
+	// place since before the hello, so a teardown is never missed.
 	conn.StartHeartbeatEvery(m.opts.HeartbeatInterval)
 
 	logging.Info("Attached to substrate %s (depth %d, topology %d nodes)",
 		welcome.YourPosition.ParentID, welcome.YourPosition.Depth, len(welcome.Topology))
 	return welcome, nil
+}
+
+// mergeAlternatives returns first followed by the entries of rest that name
+// an address and port first does not already have.
+func mergeAlternatives(first, rest []ws.AlternativeParent) []ws.AlternativeParent {
+	type endpoint struct {
+		address  string
+		httpPort int
+	}
+	seen := make(map[endpoint]bool, len(first)+len(rest))
+	merged := make([]ws.AlternativeParent, 0, len(first)+len(rest))
+	for _, alternatives := range [][]ws.AlternativeParent{first, rest} {
+		for _, alternative := range alternatives {
+			key := endpoint{alternative.Address, alternative.HTTPPort}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			merged = append(merged, alternative)
+		}
+	}
+	return merged
 }
 
 // StartAttach attaches a transient to a substrate in the background and
