@@ -598,7 +598,58 @@
   Entries already stored under such keys are not migrated or removed: they
   stay readable by the paths that could already read them and expire on
   their TTL.
-
+- Bound the peer table and refuse malformed peer records alike on every path
+  (#211). The table had no limit: every well-formed record in a bootstrap
+  request, a `SYNC` or a seed's bootstrap answer was stored, and each one
+  costs a `PING` per 30-second round and, once a message is queued for it, a
+  send queue with 4 workers. Measured with fabricated records at addresses
+  that refuse connections: 10,000 records are 1.6 MB of table, 228 MB and
+  40,000 goroutines once each has a send queue, and 10,000 dials per round;
+  100,000 are 15.5 MB, 2.1 GB and 400,000 goroutines, and 100,000 dials
+  taking 7 to 11 seconds per round. At addresses that accept a connection and
+  never answer, a round takes 5 seconds per 16 records: 20 seconds for 64
+  (measured), 52 minutes for 10,000, so records were added faster than three
+  failed rounds could remove them.
+  - A node now keeps at most 1,024 peer records, of which at most 64 may be
+    records that have not yet answered a health check. Both are fixed
+    numbers with no setting. A new record that finds no room is not stored,
+    is counted in the new `gossip_peer_referrals_refused_total`, and is
+    logged at debug level only. Its sender gets the ordinary answer: `200`
+    for a `SYNC`, the peer list for a bootstrap request.
+  - Nothing is removed to make room, so a peer that has answered a health
+    check keeps its entry whatever arrives. Its first matched `PONG`
+    releases a record's unverified slot.
+  - A signed root at its signed origin and enclave, and a seed the node
+    bootstrapped from, are stored whatever the table holds.
+  - Joining stays permissionless: any well-formed record is stored while
+    there is room, and nothing is approved. While every unverified slot of a
+    node is taken, a node announcing itself to it is not stored by it until
+    slots free (within four rounds); it still receives the peer list. A
+    node starting in a mesh of more than 64 peers learns the rest over later
+    repair answers.
+  - A bootstrap request starts announcements to the other peers only when it
+    stores a new record. Each request used to start one send per peer, also
+    for a record the table already held.
+  - A peer record is refused with one error on every path into the table
+    when it has no ID, names this node's own ID or advertised origin, has an
+    ID or enclave over 128 bytes, an address over 253 or an `http_origin`
+    over 300, holds a control character, has a port out of range (`http_port`
+    0 where it is the route), gives no usable HTTP(S) origin, or carries an
+    `inbound` other than `true`, `false` or empty. `/v1/gossip/message`
+    answers `400` for such a `SYNC` or `SYNC_REQUEST`, and `/v1/bootstrap`
+    now answers `400` with the same message where it answered `200` with
+    `"success": false`; a WebSocket frame is dropped. A seed's answer that
+    lists such a record has that record skipped. Before, an `http_origin`
+    made the address and ports unchecked, no field but the 8 KiB envelope
+    limited an ID or enclave, and a record at the node's own address was
+    stored and pinged.
+  - Compatibility: a `SYNC` naming the receiving node's own ID was ignored
+    with `200` and is now answered `400`; current nodes do not send one. Two
+    nodes that both advertise the same origin, such as the `localhost`
+    default, now refuse each other's records at once where they stored and
+    then evicted them. The per-sender limit on peer requests (CLO-833) and
+    the body and envelope limits (#177) are unchanged. See
+    [peer table bounds](docs/architecture.md#peer-table-bounds).
 - Add tests that fail when the opacity or local-lifetime contract is broken
   (#183). No node behaviour changes; the tests found no violation.
   - A canary test writes values that each carry a random marker through

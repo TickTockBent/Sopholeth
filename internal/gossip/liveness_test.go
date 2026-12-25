@@ -204,10 +204,23 @@ func TestGhostIsEvictedWhenNewIDIsUnknown(t *testing.T) {
 // (the localhost default on a shared host), the PING lands on A, which
 // rejects a PING addressed to M, so M is evicted. Before #213 A answered
 // itself with 200 and M looked alive while never receiving replicas.
+//
+// A record that spells A's own advertised origin is not stored at all (#211).
+// One that reaches A under another spelling of its address is stored and
+// evicted as before.
 func TestWrongAdvertisedAddressPointingAtPinger(t *testing.T) {
 	nodeA := startLivenessNode(t, "A", "", "")
 	nodeM := startLivenessNode(t, "M", "", "") // listens elsewhere
-	misadvertised := nodeAt(t, "M", nodeA.address)
+	if _, err := nodeA.protocol.admitPeer(nodeAt(t, "M", nodeA.address), peerSourceReferral); !errors.Is(err, ErrMalformedPeerRecord) {
+		t.Fatalf("record at A's own advertised origin: err = %v, want ErrMalformedPeerRecord", err)
+	}
+	expectPeers(t, nodeA.protocol, "after a record at A's own origin")
+
+	_, listenPort, err := net.SplitHostPort(nodeA.address)
+	if err != nil {
+		t.Fatalf("split %s: %v", nodeA.address, err)
+	}
+	misadvertised := nodeAt(t, "M", net.JoinHostPort("localhost", listenPort))
 	if !nodeA.protocol.addPeer(misadvertised) || !nodeM.protocol.addPeer(nodeA.protocol.localNode) {
 		t.Fatal("setup: could not add peers")
 	}

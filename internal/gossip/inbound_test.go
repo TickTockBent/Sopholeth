@@ -123,5 +123,8 @@ func TestAddPeerInboundUpdateDoesNotRaceReaders(t *testing.T) {
 		if got := peerByID(p, id).Inbound; got != "true" {
 			t.Fatalf("peer %s inbound = %q, want true", id, got)
 		}
+		// Each peer is an unverified referral; the table holds only
+		// MaxUnverifiedPeers of those at once (#211).
+		p.removePeer(id)
 	}
 }

@@ -148,17 +148,26 @@ func (cn *ClusterNode) clampTTL(seconds int64) time.Duration {
 //   - message_id and in_reply_to are at most MaxMessageIDBytes. The dedup
 //     cache keeps the IDs of up to 100,000 PUTs, so an unbounded ID would be
 //     unbounded memory.
+//
 //   - The node IDs and the advertised peer record together fit
 //     GossipEnvelopeBytes, the room the gossip body limit leaves for them. A
 //     WebSocket frame may be far larger than an HTTP gossip body, and a peer
 //     record is kept for as long as the peer is.
+//
 //   - A PUT has a message ID. PUTs are deduplicated by ID, so PUTs without
 //     one would be dropped as copies of each other.
+//
 //   - A PUT's key passes CheckKey, the rule client writes follow (#171). A
 //     peer running an older version may still forward a key the HTTP data
 //     route cannot serve; it is refused here like any other malformed PUT.
 //     Key length is not checked here: validateWrite answers that with
 //     ErrKeyTooLong, as before.
+//
+//   - The peer record a SYNC or SYNC_REQUEST advertises passes
+//     gossip.ValidatePeerRecord (#211): these are the messages whose record
+//     is kept, and a bootstrap request's record gets the same check, so a
+//     record is refused alike on every path into the peer table. The error
+//     then also wraps gossip.ErrMalformedPeerRecord.
 //
 // An empty from is not refused: such a message is handled like one from an
 // ID this node has no peer record for, which any sender can also claim.
@@ -184,6 +193,21 @@ func (cn *ClusterNode) validateInboundMessage(msg *gossip.Message) error {
 	}
 	if envelopeBytes > GossipEnvelopeBytes {
 		return fmt.Errorf("%w: node IDs and peer record are %d bytes, limit is %d", ErrMalformedMessage, envelopeBytes, GossipEnvelopeBytes)
+	}
+	if advertisesPeer := msg.Type == gossip.MessageTypeSync || msg.Type == gossip.MessageTypeSyncRequest; advertisesPeer && msg.NodeInfo != nil {
+		if err := cn.protocol.ValidatePeerRecord(msg.NodeInfo); err != nil {
+			return fmt.Errorf("%w: %w", ErrMalformedMessage, err)
+		}
+	}
+	return nil
+}
+
+// ValidateBootstrapRequest applies to the record in a bootstrap request the
+// checks a SYNC's record gets, so the HTTP handler can refuse a malformed
+// one with the same error and status.
+func (cn *ClusterNode) ValidateBootstrapRequest(req *gossip.BootstrapRequest) error {
+	if err := cn.protocol.ValidatePeerRecord(req.PeerRecord()); err != nil {
+		return fmt.Errorf("%w: %w", ErrMalformedMessage, err)
 	}
 	return nil
 }

@@ -240,6 +240,71 @@ address, not the operator; joining stays open. Give long-running nodes a fixed
 [configuration](configuration.md)). Upgrade nodes together: an older peer
 does not echo `in_reply_to`, so a newer node evicts it after three rounds.
 
+#### Peer table bounds
+
+A node keeps at most 1,024 peer records, and at most 64 of them may be
+records that have not yet answered a health check (#211). Both numbers are
+fixed; there is no setting. A record enters the table on an unauthenticated
+announcement (a bootstrap request, a `SYNC` or `SYNC_REQUEST`, or a peer
+listed in a seed's bootstrap answer), and until its first matched `PONG`
+nothing shows that anything answers at its address. That first `PONG`
+releases the record's unverified slot. A record that never answers is evicted
+after three rounds like any other.
+
+When either bound is reached, a new record is not stored:
+
+- Nothing is removed to make room. A peer that has answered a health check
+  keeps its entry whatever arrives.
+- The sender gets its ordinary answer: `200` for a `SYNC`, and the peer list
+  for a bootstrap request, so a joining node can still reach the rest of the
+  mesh. The record is not announced to other peers.
+- The refusal is counted in `gossip_peer_referrals_refused_total` and logged
+  at debug level only.
+
+Two kinds of record are stored whatever the table holds, and use no
+unverified slot: a signed root advertised at its signed origin and enclave,
+and a seed the node bootstrapped from (the first record in the seed's answer
+at the address the node dialled). The signed list and the node's own
+configuration set how many of those there are; senders do not.
+
+These are local resource limits, not membership. Any well-formed record is
+accepted while there is room, nothing is approved or agreed, and a mesh of
+more than 1,024 nodes still replicates: each node forwards a write to a
+sample of the peers it does list.
+
+What the limits cost a real node:
+
+- While every unverified slot of a node is taken, a node that announces
+  itself to it is not stored by it. The slots free within four rounds of
+  the last unanswering record arriving; the node is then stored on its next
+  announcement (an under-peered node announces every tick, any other node
+  with its repair request) or when a neighbour names it.
+- A node that starts in a mesh of more than 64 peers stores its seeds and
+  the first 64 peers they list. The rest arrive with later repair answers,
+  as health checks free the slots.
+- A bootstrap request starts announcements to the other peers only when it
+  stores a new record. Repeating a request for a stored record starts none.
+
+Why these sizes. One record costs a `PING` every 30 seconds and, once the
+node has queued a message for the peer, a 128-slot send queue with 4 workers:
+about 23 KB and 4 goroutines. A health-check round sends 16 `PING`s at a
+time, and an address that accepts a connection and never answers holds its
+slot for the 5-second send timeout, so n such records add n/16 × 5 seconds to
+a round: 20 seconds for 64, which still fits the tick, and 52 minutes for
+10,000. A matched `PONG` is compared with every other record's address, so a
+round over answering peers costs time quadratic in the table size: measured
+on a loaded 4-core machine, 0.6 s for 512 peers, 3 s for 1,024 and 36 s for
+4,096. Without a bound, announcements at the
+[peer rate limit](configuration.md#peer-gossip-and-bootstrap) add records
+faster than three failed rounds remove them.
+
+A peer record is refused as malformed, on every path alike, when it has no
+ID or names this node's own ID or advertised origin, when a field is too long
+(ID and enclave 128 bytes, address 253, `http_origin` 300) or holds a control
+character, when a port is out of range, when its address or `http_origin` is
+not a usable HTTP(S) origin, or when `inbound` is not `true`, `false` or
+empty. See [gossip messages](api.md) for the exact list.
+
 #### Re-learning an evicted peer
 
 Eviction is a local decision, and it can be wrong: a link that fails in one
@@ -263,7 +328,10 @@ minutes of the link working (one interval, then a round each way), provided
 the peer they ask reaches both. This is local peer-table repair, not a membership protocol: no node's
 list is authoritative, nothing is agreed, and a referral is still an
 unauthenticated route that the health check then tests. A re-learned peer
-receives writes made from then on. Writes it missed are not sent again.
+receives writes made from then on. Writes it missed are not sent again. A
+re-learned peer is a new record like any other: with the table or its
+unverified share full it is stored once there is room
+(see [peer table bounds](#peer-table-bounds)).
 
 Cost: one request and one `SYNC` per peer the responder lists (at most the
 128-message send queue), so a mesh of N nodes exchanges about N² repair

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -27,6 +28,9 @@ type clusterMetrics struct {
 	// peerRetirements counts peers removed because another ID answered a
 	// matched PONG at the same address (#213).
 	peerRetirements prometheus.Counter
+	// peerReferralsRefused counts new peer records not stored because the
+	// peer table, or its share for unverified referrals, was full (#211).
+	peerReferralsRefused prometheus.Counter
 	// dedupCapacityEvictions counts unexpired message IDs dropped because the
 	// dedup cache was full. A rising count means the duplicate window is
 	// shorter than seenMessageTTL under the current message rate.
@@ -61,12 +65,16 @@ func newClusterMetrics() *clusterMetrics {
 				Name: "gossip_peer_retirements_total",
 				Help: "Total number of peer IDs retired because a different ID answered a matched PONG at the same address",
 			}),
+			peerReferralsRefused: prometheus.NewCounter(prometheus.CounterOpts{
+				Name: "gossip_peer_referrals_refused_total",
+				Help: "Total number of new peer records not stored because the peer table, or its share for peers that have not yet answered a health check, was full",
+			}),
 			dedupCapacityEvictions: prometheus.NewCounter(prometheus.CounterOpts{
 				Name: "gossip_dedup_capacity_evictions_total",
 				Help: "Total number of unexpired message IDs dropped from the full dedup cache to make room for newer ones",
 			}),
 		}
-		prometheus.MustRegister(sharedMetrics.peersActive, sharedMetrics.peerEvictions, sharedMetrics.peerJoins, sharedMetrics.pingFailures, sharedMetrics.peerRetirements, sharedMetrics.dedupCapacityEvictions)
+		prometheus.MustRegister(sharedMetrics.peersActive, sharedMetrics.peerEvictions, sharedMetrics.peerJoins, sharedMetrics.pingFailures, sharedMetrics.peerRetirements, sharedMetrics.peerReferralsRefused, sharedMetrics.dedupCapacityEvictions)
 	})
 	return sharedMetrics
 }
@@ -189,19 +197,26 @@ const seenMessageTTL = (MaxForwardHops + 1) * (DefaultMaxSendAge + DefaultSendTi
 const maxSeenMessages = 100000
 
 type Protocol struct {
-	localNode         *Node
-	peers             map[NodeID]*Node
-	peerFailures      map[NodeID]int         // consecutive ping failures per peer
-	pendingProbes     map[NodeID]string      // MessageID of the unanswered PING per peer
-	rootBindings      map[NodeID]PeerBinding // last verified root routes, independent of role expiry
-	peersMutex        sync.RWMutex
-	replicationFactor int
-	clusterSecret     string
-	messageHandler    func(*Message) error
-	transport         Transport
-	bootstrapClient   *http.Client // verified once in NewProtocol/ConfigureBootstrap
-	checkSeed         func(string, []*Node) error
-	topologyTicker    *time.Ticker
+	localNode     *Node
+	peers         map[NodeID]*Node
+	peerFailures  map[NodeID]int    // consecutive ping failures per peer
+	pendingProbes map[NodeID]string // MessageID of the unanswered PING per peer
+	// unverifiedReferrals holds the peers admitted as referrals that have
+	// not yet answered a health check; at most MaxUnverifiedPeers (#211).
+	unverifiedReferrals map[NodeID]struct{}
+	// MaxPeers and MaxUnverifiedPeers, except in tests that need a small
+	// table. Set before any peer is added.
+	maxPeers, maxUnverifiedPeers int
+	refusedReferrals             atomic.Int64           // referrals not stored for want of room
+	rootBindings                 map[NodeID]PeerBinding // last verified root routes, independent of role expiry
+	peersMutex                   sync.RWMutex
+	replicationFactor            int
+	clusterSecret                string
+	messageHandler               func(*Message) error
+	transport                    Transport
+	bootstrapClient              *http.Client // verified once in NewProtocol/ConfigureBootstrap
+	checkSeed                    func(string, []*Node) error
+	topologyTicker               *time.Ticker
 	// Topology ticks left until the next periodic repair request (#165).
 	// Guarded by peersMutex.
 	ticksUntilTopologyRepair int
@@ -247,14 +262,17 @@ func (p *Protocol) ConfigureBootstrap(client *http.Client, check func(string, []
 
 func NewProtocol(localNode *Node, replicationFactor int, clusterSecret string) *Protocol {
 	protocol := &Protocol{
-		localNode:         localNode,
-		peers:             make(map[NodeID]*Node),
-		peerFailures:      make(map[NodeID]int),
-		pendingProbes:     make(map[NodeID]string),
-		replicationFactor: replicationFactor,
-		clusterSecret:     clusterSecret,
-		stopChan:          make(chan struct{}),
-		seenMessages:      newSeenCache(maxSeenMessages, seenMessageTTL, time.Now),
+		localNode:           localNode,
+		peers:               make(map[NodeID]*Node),
+		peerFailures:        make(map[NodeID]int),
+		pendingProbes:       make(map[NodeID]string),
+		unverifiedReferrals: make(map[NodeID]struct{}),
+		maxPeers:            MaxPeers,
+		maxUnverifiedPeers:  MaxUnverifiedPeers,
+		replicationFactor:   replicationFactor,
+		clusterSecret:       clusterSecret,
+		stopChan:            make(chan struct{}),
+		seenMessages:        newSeenCache(maxSeenMessages, seenMessageTTL, time.Now),
 		// A random first delay spreads the nodes of a mesh over the
 		// interval, so they do not all ask in the same tick.
 		ticksUntilTopologyRepair: 1 + rand.Intn(topologyRepairIntervalTicks),
@@ -357,71 +375,12 @@ func (p *Protocol) Stop() error {
 	return p.stopError
 }
 
-// addPeer accepts new peers and unchanged advertisements. Unsigned referrals
-// cannot move an established peer or contradict a signed root binding, even
-// when that root has not joined (or has been evicted).
-func (p *Protocol) addPeer(node *Node) bool {
-	if node == nil || node.ID == "" {
-		return false
-	}
-	if node.ID == p.localNode.ID {
-		logging.Warn("[%s] addPeer rejected: attempted to add self (%s) — caller likely missing a self-filter",
-			p.localNode.ID, node.ID)
-		return false
-	}
-
-	peerCopy := *node
-	if peerCopy.Enclave == "" {
-		peerCopy.Enclave = "default"
-	}
-	origin, err := peerCopy.Origin()
-	if err != nil {
-		return false
-	}
-	binding := PeerBinding{Origin: origin, Enclave: peerCopy.Enclave}
-	p.peersMutex.Lock()
-	if root, pinned := p.rootBindings[node.ID]; pinned && root != binding {
-		p.peersMutex.Unlock()
-		logging.Warn("[%s] Rejected peer %s: advertisement conflicts with signed root", p.localNode.ID, node.ID)
-		return false
-	}
-	if existing := p.peers[node.ID]; existing != nil {
-		existingOrigin, _ := existing.Origin()
-		matches := existingOrigin == origin && existing.Enclave == peerCopy.Enclave
-		// A record first learned from an older build has no inbound claim;
-		// take one from a later advertisement of the same route. A known
-		// claim is not overwritten, since relays may carry stale copies.
-		// Replace rather than mutate: callers holding a GetPeers snapshot
-		// read *Node fields without peersMutex (same rule as SetRootBindings).
-		if matches && existing.Inbound == "" && peerCopy.Inbound != "" {
-			updated := *existing
-			updated.Inbound = peerCopy.Inbound
-			p.peers[node.ID] = &updated
-		}
-		p.peersMutex.Unlock()
-		if !matches {
-			logging.Warn("[%s] Rejected peer %s: advertisement changes established route or enclave", p.localNode.ID, node.ID)
-		}
-		return matches
-	}
-	p.peers[node.ID] = &peerCopy
-	delete(p.peerFailures, node.ID) // reset failure counter on (re-)add
-	delete(p.pendingProbes, node.ID)
-	peerCount := len(p.peers)
-	p.peersMutex.Unlock()
-
-	if p.metrics != nil {
-		p.metrics.peersActive.Set(float64(peerCount))
-		p.metrics.peerJoins.Inc()
-	}
-	return true
-}
-
 func (p *Protocol) removePeer(nodeID NodeID) {
 	p.peersMutex.Lock()
 	delete(p.peers, nodeID)
 	delete(p.peerFailures, nodeID)
 	delete(p.pendingProbes, nodeID)
+	delete(p.unverifiedReferrals, nodeID)
 	// Under peersMutex so no message can be queued for a peer that is gone.
 	p.dispatcher.removePeer(nodeID)
 	peerCount := len(p.peers)
@@ -523,6 +482,8 @@ func (p *Protocol) handlePong(msg *Message) error {
 	// PONG is only a liveness proof. It cannot update routing or enclave data.
 	delete(p.pendingProbes, msg.From)
 	delete(p.peerFailures, msg.From)
+	// The ID answers at its address: it no longer holds an unverified slot.
+	delete(p.unverifiedReferrals, msg.From)
 	var staleIDs []NodeID
 	if origin, err := peer.Origin(); err == nil {
 		for otherID, other := range p.peers {
@@ -552,13 +513,15 @@ func (p *Protocol) handleSync(msg *Message) error {
 	// SYNC messages carry information about a node (either the sender
 	// introducing itself, or a peer propagating knowledge of a third node).
 	if msg.NodeInfo != nil {
-		// Don't add ourselves as a peer
-		if msg.NodeInfo.ID == p.localNode.ID {
-			return nil
-		}
-
-		if !p.addPeer(msg.NodeInfo) {
+		switch admission, err := p.admitPeer(msg.NodeInfo, peerSourceReferral); admission {
+		case peerRefusedMalformed:
+			return err
+		case peerRefusedConflict:
 			return fmt.Errorf("rejected peer advertisement for %s", msg.NodeInfo.ID)
+		case peerRefusedFull:
+			// Not stored and not an error: the record is acceptable, and
+			// the sender did nothing a retry would put right.
+			return nil
 		}
 	} else {
 		logging.Debug("[%s] SYNC message from %s has no NodeInfo", p.localNode.ID, msg.From)

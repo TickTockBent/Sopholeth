@@ -24,7 +24,12 @@ logs a warning at startup when either is missing. With a generated ID, each
 restart joins under a new ID, and peers keep the old record until a health
 check retires it. With the `localhost` default, peers on other hosts send this
 node's PINGs and PUTs to themselves, so they evict it and it receives no
-replicas. Embedded MCP nodes are exempt from the warning.
+replicas; a peer that advertises the same `localhost` origin itself refuses
+the record outright. Embedded MCP nodes are exempt from the warning.
+
+Peers refuse a record whose `NODE_ID` or `NODE_ENCLAVE` is longer than 128
+bytes or holds a control character, whose `NODE_ADDRESS` is longer than 253
+bytes, or whose `NODE_HTTP_ORIGIN` is longer than 300 bytes.
 
 Private mode disables public HTTPS discovery; it does not add authentication
 or bind to loopback. An enclave is a replication boundary, not an
@@ -222,6 +227,15 @@ the limit. Limits of this size assume:
   send another about ⌈√N⌉ + 1 times that limit, which is more than this
   limit admits (N = 11 gives 5 times). Below that extreme a large enclave
   stays inside it.
+
+The peer table has fixed bounds of its own, with no setting: 1,024 peer
+records, of which at most 64 may be records that have not yet answered a
+health check. Signed roots and the node's own bootstrap seeds are stored
+beside them. A record that finds no room is not stored and is counted in
+`gossip_peer_referrals_refused_total`; a steadily rising count means more
+announcements are arriving than the node keeps. `gossip_peers_active` never
+exceeds 1,024 plus the roots and seeds. See
+[peer table bounds](architecture.md#peer-table-bounds).
 
 A sender over the limit loses the refused messages: gossip sends are not
 retried. A refused `PUT` is a missed replica and a refused `ACK` can turn a

@@ -1104,6 +1104,12 @@ func (s *HTTPServer) bootstrapHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A malformed peer record is refused as it is in a SYNC (#211).
+	if err := s.clusterNode.ValidateBootstrapRequest(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
 	resp := s.clusterNode.HandleBootstrap(&req)
 
 	w.Header().Set("Content-Type", "application/json")
