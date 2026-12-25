@@ -11,6 +11,9 @@ import (
 // ErrStoreFull is returned when a write would exceed the configured capacity.
 var ErrStoreFull = errors.New("store capacity exceeded")
 
+// ErrInvalidTTL is returned by Put for a TTL that is zero or negative.
+var ErrInvalidTTL = errors.New("TTL must be positive")
+
 const (
 	// DefaultSweepInterval is the wait between background sweeper wakeups.
 	// The sweeper removes only entries that are already expired, in small
@@ -169,7 +172,18 @@ func newMemoryStoreWithoutWorker(maxBytes int64) *MemoryStore {
 // had. It returns ErrStoreFull when the capacity limit prevents the write and
 // ErrStoreClosed after Close: a closed store has no sweeper to remove the
 // entry when it expires and no subscribers to tell, so it takes no writes.
+//
+// A ttl of zero or less returns ErrInvalidTTL and changes nothing (#177).
+// Such an entry would be expired on arrival: no read would return it, yet it
+// would count against capacity until swept, be announced to stream
+// subscribers, and hide a live entry it overwrote. The node clamps every TTL
+// to its configured bounds before it calls Put, so this is the store's own
+// floor, not a second policy.
 func (m *MemoryStore) Put(key string, data []byte, ttl time.Duration) error {
+	if ttl <= 0 {
+		return ErrInvalidTTL
+	}
+
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 

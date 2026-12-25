@@ -10,6 +10,25 @@ import (
 	"time"
 )
 
+// putAlreadyExpired stores key so that it is expired, and not yet swept, by
+// the store's clock when the call returns. Put refuses a TTL that is not
+// positive, so the entry is written one hour in the store's past with a
+// one-second TTL.
+func putAlreadyExpired(t *testing.T, store *MemoryStore, key string) {
+	t.Helper()
+	store.mutex.Lock()
+	presentClock := store.now
+	store.now = func() time.Time { return presentClock().Add(-time.Hour) }
+	store.mutex.Unlock()
+	putError := store.Put(key, nil, time.Second)
+	store.mutex.Lock()
+	store.now = presentClock
+	store.mutex.Unlock()
+	if putError != nil {
+		t.Fatalf("Put(%q) in the store's past: %v", key, putError)
+	}
+}
+
 func TestStreamSnapshotAndMutations(t *testing.T) {
 	m := NewMemoryStore(0)
 	defer m.Close()
@@ -21,7 +40,7 @@ func TestStreamSnapshotAndMutations(t *testing.T) {
 	large := bytes.Repeat([]byte{0xff}, StreamPreviewBytes+1)
 	m.Put("large", large, time.Minute)
 	m.Put("empty", nil, time.Minute)
-	m.Put("expired", nil, -time.Second)
+	putAlreadyExpired(t, m, "expired")
 	snapshot, sub, err := m.Subscribe()
 	if err != nil {
 		t.Fatal(err)
@@ -224,7 +243,7 @@ func TestStreamSnapshotKeepsNewestWithinBounds(t *testing.T) {
 			for i := 0; i < total; i++ {
 				m.Put(fmt.Sprintf("%05d", i), payload, time.Minute)
 			}
-			m.Put("expired", nil, -time.Second)
+			putAlreadyExpired(t, m, "expired")
 			snapshot, sub, err := m.Subscribe()
 			if err != nil {
 				t.Fatal(err)

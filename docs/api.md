@@ -42,6 +42,7 @@ peer writes. Oversized writes are rejected before storage or replication.
 | `202 Accepted` | Stored locally; quorum was not confirmed before the write timeout, or before the request ended. |
 | `400 Bad Request` | The key breaks the key rule above. Nothing is stored. The node does not clean paths and never redirects: everything after `/v1/data/` is the key as sent, so a doubled slash (`/v1/data//lead`) or a dot segment followed by more path (`/v1/data/./x`) is a key with a `/`, and `/v1/data/.` and `/v1/data/..` are the keys `.` and `..`. |
 | `413 Request Entity Too Large` | The value, key, or ingress request body exceeds its configured limit. |
+| `503 Service Unavailable` | The node is shutting down and its store no longer takes writes. Nothing was stored. Sent with `Retry-After: 5`; a retry is a new write to whichever node answers it. |
 | `507 Insufficient Storage` | The local storage capacity limit prevented the write. Capacity counts key bytes, value bytes, and a fixed per-entry overhead; see [configuration](configuration.md). |
 
 Quorum is an acknowledgement threshold, not proof of global agreement. Each
@@ -270,6 +271,9 @@ message in a WebSocket frame is dropped and the connection stays open. A
 refused message is not stored, acknowledged, forwarded or sent to attached
 children. A message of a type the node does not know is ignored and answered
 `200`.
+
+A PUT that reaches a node whose store is already closed for shutdown is
+answered `503` with `Retry-After: 5`. It is not stored or acknowledged.
 
 A forwarded PUT carries `hops`, the number of times it has been forwarded,
 omitted when 0. Nodes forward a PUT only while `hops` is below 8 (see

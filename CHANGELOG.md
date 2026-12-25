@@ -542,9 +542,28 @@
   expiry had stopped and stream subscribers were gone. It now returns
   `ErrStoreClosed` and changes nothing; reads still answer from what the
   store held. `ClusterNode.Stop` closes the store, so a client or peer write
-  that reaches a node after `Stop` gets that error (HTTP `500`) and is not
-  stored. In a normal shutdown the HTTP server has stopped taking requests
+  that reaches a node after `Stop` gets that error (HTTP `503`, see the
+  entry above) and is not stored. In a normal shutdown the HTTP server has stopped taking requests
   before `Stop` runs.
+- Answer a write to a closed store `503`, not `500` (#177). A client `PUT`
+  that outlives the shutdown drain, or a peer PUT that arrives after
+  `ClusterNode.Stop` has closed the store, got `500 Write failed` or
+  `500 Gossip error`, which reads as a fault in the node. `/v1/data/{key}`
+  and `/v1/gossip/message` now answer `503` with `Retry-After: 5`, the answer
+  `/v1/stream` already gave for a closed store, and the text
+  `Node is shutting down; the write was not stored`. As before, nothing is
+  stored or acknowledged. The MCP `store` tool already returned a tool error
+  naming the closed store; a test now pins it. See
+  [store](docs/api.md#store).
+- Refuse a TTL that is not positive in the store itself (#177).
+  `MemoryStore.Put` took any TTL. With zero or a negative one it kept an
+  entry that was expired on arrival: no read returned it, it counted against
+  capacity until the next sweep, stream subscribers were sent a `put` for it,
+  and an overwrite made a live key unreadable. `Put` now returns
+  `storage.ErrInvalidTTL` and changes nothing. No request can reach this:
+  client and peer writes are clamped to the node's TTL bounds, at least 300
+  seconds, before the store sees them. It is a floor for code that calls the
+  store directly, not a new limit.
 - Add tests that fail when a request stalls behind the store lock (#280).
   Two earlier versions of the bounded storage paths held the lock for a whole
   pass and still passed every test. The new tests count work per lock hold

@@ -818,6 +818,20 @@ func (s *HTTPServer) topologyHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(resp)
 }
 
+// closedStoreRetryAfterSeconds is the Retry-After a write refused by a closed
+// store carries. It is the value GET /v1/stream sends for the same error.
+const closedStoreRetryAfterSeconds = "5"
+
+// refuseWriteToClosedStore answers a write that reached the node after
+// ClusterNode.Stop closed its store: a request that outlived the shutdown
+// drain, or a peer message on a connection not yet closed (#177). Nothing
+// was stored. The node is stopping, not broken, so the answer is 503 and
+// not 500.
+func refuseWriteToClosedStore(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", closedStoreRetryAfterSeconds)
+	http.Error(w, "Node is shutting down; the write was not stored", http.StatusServiceUnavailable)
+}
+
 func (s *HTTPServer) putHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	key := vars["key"]
@@ -893,6 +907,10 @@ func (s *HTTPServer) putHandler(w http.ResponseWriter, r *http.Request) {
 			// confirmed before the write timeout or the request ended.
 			w.WriteHeader(http.StatusAccepted)
 			fmt.Fprintf(w, "Accepted (quorum pending)")
+			return
+		}
+		if errors.Is(err, storage.ErrStoreClosed) {
+			refuseWriteToClosedStore(w)
 			return
 		}
 		http.Error(w, fmt.Sprintf("Write failed: %v", err), http.StatusInternalServerError)
@@ -1066,6 +1084,10 @@ func (s *HTTPServer) gossipHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, cluster.ErrMalformedMessage) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, storage.ErrStoreClosed) {
+			refuseWriteToClosedStore(w)
 			return
 		}
 		http.Error(w, fmt.Sprintf("Gossip error: %v", err), http.StatusInternalServerError)
