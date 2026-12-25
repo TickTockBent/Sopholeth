@@ -7,6 +7,8 @@ import (
 	"sort"
 	"testing"
 	"time"
+
+	"sopholeth/internal/storage"
 )
 
 // Regression tests for #291: list_keys walked every live key under one store
@@ -203,4 +205,81 @@ func TestListKeysEmptyIsAnEmptyArray(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestListKeysReturnsEveryLiveKeyAroundAnExpiredBacklog is the MCP side of
+// CLO-871: list_keys returns every live key when a long run of expired,
+// unswept keys sits in the middle of the range. The store reads such a page
+// in several holds of its read lock (the storage tests count them); this
+// checks the tool's paging on top of that loses and repeats nothing.
+//
+// The node refuses lifetimes under five minutes, so the tool lists a store
+// the test filled directly. The expired entries have a one-nanosecond
+// lifetime and the store's sweeper first runs 30 seconds after the store is
+// made, so they are still in the index when the listing runs; if the test
+// were ever that slow it would pass for a weaker reason, never fail.
+func TestListKeysReturnsEveryLiveKeyAroundAnExpiredBacklog(t *testing.T) {
+	const liveKeysOnEachSide = listKeysPageSize + 500
+	const expiredKeysBetween = 5*storage.MaxScanPageVisits + 123
+
+	server := newListKeysServer(t, nil)
+	store := storage.NewMemoryStore(0)
+	t.Cleanup(store.Close)
+
+	liveKeysBefore := numberedKeys("range/a-live-", liveKeysOnEachSide)
+	liveKeysAfter := numberedKeys("range/z-live-", liveKeysOnEachSide)
+	for _, key := range append(append([]string{"other"}, liveKeysBefore...), liveKeysAfter...) {
+		if err := store.Put(key, []byte("value"), time.Hour); err != nil {
+			t.Fatalf("Put(%q): %v", key, err)
+		}
+	}
+	// Every 500th key of the middle run is live. The visit bound and the
+	// live keys before the run are multiples of 500, so the store's lock
+	// holds inside the run end on those live keys: a walk that resumed in
+	// the wrong place would list them twice or not at all.
+	var liveKeysInRun []string
+	for keyIndex, key := range numberedKeys("range/m-mostly-expired-", expiredKeysBetween) {
+		timeToLive := time.Nanosecond
+		if keyIndex%500 == 499 {
+			timeToLive = time.Hour
+			liveKeysInRun = append(liveKeysInRun, key)
+		}
+		if err := store.Put(key, []byte("value"), timeToLive); err != nil {
+			t.Fatalf("Put(%q): %v", key, err)
+		}
+	}
+	time.Sleep(time.Millisecond) // well past one nanosecond on any clock
+
+	var calls []scanPageCall
+	server.scanPage = func(prefix, cursor string, limit int) []string {
+		page := store.ScanPage(prefix, cursor, limit)
+		calls = append(calls, scanPageCall{prefix: prefix, cursor: cursor, limit: limit, returned: page})
+		return page
+	}
+
+	requireListed := func(what string, listed, wantKeys []string) {
+		t.Helper()
+		if len(listed) != len(wantKeys) {
+			t.Fatalf("%s returned %d keys, want the %d live ones", what, len(listed), len(wantKeys))
+		}
+		for keyIndex, wantKey := range wantKeys {
+			if listed[keyIndex] != wantKey {
+				t.Fatalf("%s key %d = %q, want %q", what, keyIndex, listed[keyIndex], wantKey)
+			}
+		}
+	}
+
+	wantInRange := append(append(append([]string{}, liveKeysBefore...), liveKeysInRun...), liveKeysAfter...)
+	requireListed("list_keys with a prefix", listedKeys(t, server, map[string]interface{}{"prefix": "range/"}), wantInRange)
+	// The second page starts before the expired run and ends after it.
+	if wantCalls := len(wantInRange)/listKeysPageSize + 1; len(calls) != wantCalls {
+		t.Fatalf("list_keys made %d store reads for %d live keys, want %d", len(calls), len(wantInRange), wantCalls)
+	}
+	secondPage := calls[1].returned
+	if len(secondPage) != listKeysPageSize || secondPage[0] >= "range/m" || secondPage[len(secondPage)-1] <= "range/m" {
+		t.Fatalf("second page has %d keys from %q to %q, want a full page spanning the expired run",
+			len(secondPage), secondPage[0], secondPage[len(secondPage)-1])
+	}
+
+	requireListed("list_keys without a prefix", listedKeys(t, server, map[string]interface{}{}), append([]string{"other"}, wantInRange...))
 }

@@ -312,6 +312,23 @@
   removes only what it needs, at most 256; and `GET /v1/keys` without a limit
   lets writes complete between its 1000-key pages. A benchmark measures a
   write while the whole keyspace is being listed. No behavior change.
+- Bound the work one key-listing read does under the store lock (CLO-871).
+  A page read held the read lock until it had collected its limit of live
+  keys, and expired keys that were not swept yet were skipped without
+  counting, so one read could walk any number of them while writes waited: a
+  page of one key behind 100,000 expired keys held the lock for about 19 ms,
+  behind 1,000,000 for about 180 ms. `ScanPage` now visits at most 2,000 index
+  keys (`storage.MaxScanPageVisits`, two pages), expired or live, per hold of
+  the lock, then frees it and continues after the last key it visited. The
+  whole read takes as long as before; the longest wait for a write no longer
+  grows with the backlog (a typical hold measured about 0.3 ms at 1,000,000
+  expired keys). `GET /v1/keys` and MCP `list_keys` return the same keys in
+  the same shape. A single page is now not one moment of the store, as a
+  listing over several pages never was: a key written or expired during the
+  read may or may not appear, keys stay sorted with no duplicates, and a key
+  live for the whole read is listed. New tests count index keys visited per
+  lock hold with an injected clock, and change the store between holds. No
+  new setting.
 
 ### Replication
 

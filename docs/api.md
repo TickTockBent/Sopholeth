@@ -92,7 +92,11 @@ unchanged, URL-encoded, to continue after that key. The maximum page `limit` is
 is unbounded.
 
 Pagination is not a snapshot: concurrent writes and expiration can change the
-set between requests. An empty result serializes as `{"keys":[]}`.
+set between requests. A single response is not a snapshot either: the node
+reads its key index in bounded steps and lets writes in between them, so a
+key written or expired while the request runs may or may not be listed. Keys
+are still sorted with no duplicates, and a key that stays live for the whole
+request is listed. An empty result serializes as `{"keys":[]}`.
 
 ## Live stream
 

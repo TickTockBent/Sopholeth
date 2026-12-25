@@ -524,6 +524,10 @@ type HTTPServer struct {
 	requestReadTimeout   time.Duration
 	responseWriteTimeout time.Duration
 	idleTimeout          time.Duration
+	// scanPage reads one page of live keys for GET /v1/keys. Nil means the
+	// cluster node's ScanPage. Tests set it to list a store they filled
+	// with expired entries, which a write through the node cannot do.
+	scanPage func(prefix, cursor string, limit int) []string
 }
 
 const defaultRequestTimeout = 30 * time.Second
@@ -826,12 +830,17 @@ func (s *HTTPServer) keysHandler(w http.ResponseWriter, r *http.Request) {
 	prefix := r.URL.Query().Get("prefix")
 	cursor := r.URL.Query().Get("cursor")
 
+	scanPage := s.scanPage
+	if scanPage == nil {
+		scanPage = s.clusterNode.ScanPage
+	}
+
 	var keys []string
 	var nextCursor string
 
 	if limit > 0 {
 		// Request limit + 1 keys to detect whether another page follows without a full scan
-		keys = s.clusterNode.ScanPage(prefix, cursor, limit+1)
+		keys = scanPage(prefix, cursor, limit+1)
 		if len(keys) > limit {
 			nextCursor = keys[limit-1]
 			keys = keys[:limit]
@@ -839,10 +848,11 @@ func (s *HTTPServer) keysHandler(w http.ResponseWriter, r *http.Request) {
 	} else {
 		// Unbounded: no limit specified in query parameters, return all matching keys (#220).
 		// Loop in pages of maxKeysLimit, releasing the read lock between batches so large
-		// keyspaces do not stall concurrent writers.
+		// keyspaces do not stall concurrent writers. The store also frees the lock inside
+		// a page that has to pass many expired keys (CLO-871).
 		pageCursor := cursor
 		for {
-			page := s.clusterNode.ScanPage(prefix, pageCursor, maxKeysLimit)
+			page := scanPage(prefix, pageCursor, maxKeysLimit)
 			if len(page) == 0 {
 				break
 			}
