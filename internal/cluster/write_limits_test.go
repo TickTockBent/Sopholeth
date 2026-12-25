@@ -156,3 +156,86 @@ func TestMalformedPeerMessagesHaveNoSideEffects(t *testing.T) {
 		t.Fatalf("message at the bounds: %v", err)
 	}
 }
+
+// TestClusterEntryPointsRefuseKeys covers #171 at the two functions every
+// write passes: Put (HTTP PUT and MCP store) and HandleGossipMessage (HTTP
+// gossip and both directions of a WebSocket attachment). It includes the
+// keys no JSON transport can deliver, invalid UTF-8 above all, which the
+// tests in cmd/server cannot send by MCP, gossip or WebSocket.
+func TestClusterEntryPointsRefuseKeys(t *testing.T) {
+	clusterNode := NewClusterNode("local", "localhost", 0, 8080, 1, 0, time.Second, "", "default")
+	t.Cleanup(clusterNode.store.(*storage.MemoryStore).Close)
+	observer := &writeObserver{}
+	clusterNode.SetChildBroadcaster(observer)
+
+	for name, refused := range map[string]struct {
+		key      string
+		wantText string
+	}{
+		"empty":                     {"", `invalid key: a key must not be empty`},
+		"slash in the middle":       {"project-x/task", `invalid key: a key must not contain "/"`},
+		"leading slash":             {"/task", `invalid key: a key must not contain "/"`},
+		"trailing slash":            {"task/", `invalid key: a key must not contain "/"`},
+		"only a slash":              {"/", `invalid key: a key must not contain "/"`},
+		"dot segments with a slash": {"../task", `invalid key: a key must not contain "/"`},
+		"dot":                       {".", `invalid key: a key must not be "." or ".."`},
+		"dot dot":                   {"..", `invalid key: a key must not be "." or ".."`},
+		"invalid UTF-8 byte":        {"bad\xffkey", `invalid key: a key must be valid UTF-8`},
+		"truncated UTF-8 sequence":  {"bad\xc3", `invalid key: a key must be valid UTF-8`},
+		"UTF-16 surrogate in UTF-8": {"sur\xed\xa0\x80", `invalid key: a key must be valid UTF-8`},
+	} {
+		if err := CheckKey(refused.key); !errors.Is(err, ErrInvalidKey) || err.Error() != refused.wantText {
+			t.Errorf("%s: CheckKey = %v, want %q", name, err, refused.wantText)
+		}
+		if err := clusterNode.ValidateKey(refused.key); !errors.Is(err, ErrInvalidKey) || err.Error() != refused.wantText {
+			t.Errorf("%s: ValidateKey = %v, want %q", name, err, refused.wantText)
+		}
+		if err := clusterNode.Put(context.Background(), refused.key, []byte("v"), time.Hour); !errors.Is(err, ErrInvalidKey) || err.Error() != refused.wantText {
+			t.Errorf("%s: Put = %v, want %q", name, err, refused.wantText)
+		}
+		messageID := "refused-" + name
+		err := clusterNode.HandleGossipMessage(&gossip.Message{
+			Type: gossip.MessageTypePut, From: "stranger", Key: refused.key, Data: []byte("v"), TTL: 300, MessageID: messageID,
+		})
+		if !errors.Is(err, ErrMalformedMessage) || !errors.Is(err, ErrInvalidKey) || err.Error() != "malformed gossip message: "+refused.wantText {
+			t.Errorf("%s: HandleGossipMessage = %v, want a malformed message with %q", name, err, refused.wantText)
+		}
+		if _, stored := clusterNode.Get(refused.key); stored || len(clusterNode.ScanPage("", "", 10)) != 0 || len(observer.forwarded) != 0 {
+			t.Errorf("%s: a refused key was stored or fanned out", name)
+		}
+		if clusterNode.protocol.MarkSeen(messageID) {
+			t.Errorf("%s: a refused PUT marked its message ID seen", name)
+		}
+	}
+
+	// The rule is about reachability, not taste: these are kept as given.
+	for _, accepted := range []string{
+		"plain", "project-x:task-42", "two words", "100%", "a%2Fb", "a+b", "what?now", "issue#171", `back\slash`,
+		"a..b", ".hidden", "...", "café-☃", "nul\x00byte", "line\r\nbreak", "already�replaced",
+	} {
+		if err := CheckKey(accepted); err != nil {
+			t.Errorf("CheckKey(%q) = %v, want it accepted", accepted, err)
+		}
+		if err := clusterNode.Put(context.Background(), accepted, []byte("v"), time.Hour); err != nil {
+			t.Errorf("Put(%q) = %v", accepted, err)
+		}
+		if _, stored := clusterNode.Get(accepted); !stored {
+			t.Errorf("key %q was not stored exactly as given", accepted)
+		}
+	}
+
+	// Length is still its own refusal, checked before the rule, so an
+	// overlong key of any content is told its size.
+	overlongSlashes := strings.Repeat("/", clusterNode.WriteLimits().MaxKeyBytes+1)
+	if err := clusterNode.ValidateKey(overlongSlashes); !errors.Is(err, ErrKeyTooLong) {
+		t.Errorf("overlong key: ValidateKey = %v, want ErrKeyTooLong", err)
+	}
+
+	// Only a PUT writes under its key. An ACK names the key of the write it
+	// answers and is not refused for it.
+	if err := clusterNode.HandleGossipMessage(&gossip.Message{
+		Type: gossip.MessageTypeAck, From: "stranger", Key: "project-x/task", MessageID: "ack-for-an-old-write",
+	}); errors.Is(err, ErrMalformedMessage) {
+		t.Errorf("an ACK was refused for its key: %v", err)
+	}
+}

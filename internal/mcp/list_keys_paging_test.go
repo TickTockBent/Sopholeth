@@ -131,9 +131,9 @@ func TestListKeysReadsInBoundedPagesAndLetsWritesThrough(t *testing.T) {
 // TestListKeysPagesWithinPrefix checks the prefix reaches every page read and
 // the result is the same keys, in the same order, as filtering a full listing.
 func TestListKeysPagesWithinPrefix(t *testing.T) {
-	matchingKeys := numberedKeys("project-x/", listKeysPageSize+7)
-	storedKeys := append(numberedKeys("other/", 20), matchingKeys...)
-	storedKeys = append(storedKeys, numberedKeys("project-y/", 20)...)
+	matchingKeys := numberedKeys("project-x:", listKeysPageSize+7)
+	storedKeys := append(numberedKeys("other:", 20), matchingKeys...)
+	storedKeys = append(storedKeys, numberedKeys("project-y:", 20)...)
 	server := newListKeysServer(t, storedKeys)
 
 	var calls []scanPageCall
@@ -144,14 +144,14 @@ func TestListKeysPagesWithinPrefix(t *testing.T) {
 		return page
 	}
 
-	listed := listedKeys(t, server, map[string]interface{}{"prefix": "project-x/"})
+	listed := listedKeys(t, server, map[string]interface{}{"prefix": "project-x:"})
 
 	if len(calls) != 2 {
 		t.Fatalf("list_keys made %d store reads, want 2", len(calls))
 	}
 	for callIndex, call := range calls {
-		if call.prefix != "project-x/" {
-			t.Errorf("store read %d used prefix %q, want %q", callIndex, call.prefix, "project-x/")
+		if call.prefix != "project-x:" {
+			t.Errorf("store read %d used prefix %q, want %q", callIndex, call.prefix, "project-x:")
 		}
 		if call.limit != listKeysPageSize {
 			t.Errorf("store read %d asked for limit %d, want %d", callIndex, call.limit, listKeysPageSize)
@@ -187,8 +187,8 @@ func TestListKeysEmptyIsAnEmptyArray(t *testing.T) {
 		arguments  map[string]interface{}
 	}{
 		{name: "empty store", storedKeys: nil, arguments: map[string]interface{}{}},
-		{name: "empty store with prefix", storedKeys: nil, arguments: map[string]interface{}{"prefix": "none/"}},
-		{name: "no key under prefix", storedKeys: []string{"other"}, arguments: map[string]interface{}{"prefix": "none/"}},
+		{name: "empty store with prefix", storedKeys: nil, arguments: map[string]interface{}{"prefix": "none:"}},
+		{name: "no key under prefix", storedKeys: []string{"other"}, arguments: map[string]interface{}{"prefix": "none:"}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			server := newListKeysServer(t, testCase.storedKeys)
@@ -226,8 +226,8 @@ func TestListKeysReturnsEveryLiveKeyAroundAnExpiredBacklog(t *testing.T) {
 	store := storage.NewMemoryStore(0)
 	t.Cleanup(store.Close)
 
-	liveKeysBefore := numberedKeys("range/a-live-", liveKeysOnEachSide)
-	liveKeysAfter := numberedKeys("range/z-live-", liveKeysOnEachSide)
+	liveKeysBefore := numberedKeys("range:a-live-", liveKeysOnEachSide)
+	liveKeysAfter := numberedKeys("range:z-live-", liveKeysOnEachSide)
 	for _, key := range append(append([]string{"other"}, liveKeysBefore...), liveKeysAfter...) {
 		if err := store.Put(key, []byte("value"), time.Hour); err != nil {
 			t.Fatalf("Put(%q): %v", key, err)
@@ -238,7 +238,7 @@ func TestListKeysReturnsEveryLiveKeyAroundAnExpiredBacklog(t *testing.T) {
 	// holds inside the run end on those live keys: a walk that resumed in
 	// the wrong place would list them twice or not at all.
 	var liveKeysInRun []string
-	for keyIndex, key := range numberedKeys("range/m-mostly-expired-", expiredKeysBetween) {
+	for keyIndex, key := range numberedKeys("range:m-mostly-expired-", expiredKeysBetween) {
 		timeToLive := time.Nanosecond
 		if keyIndex%500 == 499 {
 			timeToLive = time.Hour
@@ -270,13 +270,13 @@ func TestListKeysReturnsEveryLiveKeyAroundAnExpiredBacklog(t *testing.T) {
 	}
 
 	wantInRange := append(append(append([]string{}, liveKeysBefore...), liveKeysInRun...), liveKeysAfter...)
-	requireListed("list_keys with a prefix", listedKeys(t, server, map[string]interface{}{"prefix": "range/"}), wantInRange)
+	requireListed("list_keys with a prefix", listedKeys(t, server, map[string]interface{}{"prefix": "range:"}), wantInRange)
 	// The second page starts before the expired run and ends after it.
 	if wantCalls := len(wantInRange)/listKeysPageSize + 1; len(calls) != wantCalls {
 		t.Fatalf("list_keys made %d store reads for %d live keys, want %d", len(calls), len(wantInRange), wantCalls)
 	}
 	secondPage := calls[1].returned
-	if len(secondPage) != listKeysPageSize || secondPage[0] >= "range/m" || secondPage[len(secondPage)-1] <= "range/m" {
+	if len(secondPage) != listKeysPageSize || secondPage[0] >= "range:m" || secondPage[len(secondPage)-1] <= "range:m" {
 		t.Fatalf("second page has %d keys from %q to %q, want a full page spanning the expired run",
 			len(secondPage), secondPage[0], secondPage[len(secondPage)-1])
 	}

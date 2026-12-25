@@ -548,6 +548,39 @@
 
 ### Replication
 
+- Apply one key rule on every write path (#171). A key is a non-empty string
+  of valid UTF-8, within the key length limit, that is not `.` or `..` and
+  contains no `/`. HTTP PUT, MCP `store`, peer gossip and WebSocket
+  attachments now refuse any other key with the same text
+  (`invalid key: ...`), from one function (`cluster.CheckKey`). Before, only
+  the length was checked: MCP `store`, gossip and the WebSocket pipe accepted
+  keys with a `/`, which `/v1/data/<key>` cannot serve; HTTP PUT accepted
+  invalid UTF-8, which the JSON gossip wire replaced with U+FFFD so replicas
+  held the value under a different key than the node written to; and `.` and
+  `..` were storable by MCP or as `%2E` but redirected away from the data
+  route when a client sent them the standard way. This is a reachability
+  rule, not a naming policy: every other key, including spaces, `%`, `+`,
+  `?`, `#`, non-ASCII text and control characters, is stored exactly as
+  given and tested to read back byte for byte over HTTP GET, `/v1/keys`, MCP
+  `list_keys` and `/v1/stream` from each of the four write paths. Keys are
+  never normalized. Arbitrary-byte keys remain out of scope.
+  Changed answers: an HTTP PUT for such a key is `400` (a key over the length
+  limit is still `413`); the texts for an empty key and a `/` are now
+  `invalid key: a key must not be empty` and
+  `invalid key: a key must not contain "/"`; MCP `store` returns a tool
+  error; a gossip PUT is answered `400 malformed gossip message: invalid
+  key: ...` and, like other malformed messages, is not stored, acknowledged,
+  forwarded or sent to attached children (an empty key used to read `a PUT
+  must have a key`). MCP `retrieve` and `exists` are unchanged and report
+  such a key missing.
+  Mixed versions: a node from before this change can still accept a key with
+  a `/` by MCP and gossip it. A current node refuses that PUT (`400` over
+  HTTP gossip, dropped on a WebSocket attachment), does not acknowledge it,
+  so it does not count toward the writer's quorum, and does not relay it.
+  Entries already stored under such keys are not migrated or removed: they
+  stay readable by the paths that could already read them and expire on
+  their TTL.
+
 - Add tests that fail when the opacity or local-lifetime contract is broken
   (#183). No node behaviour changes; the tests found no violation.
   - A canary test writes values that each carry a random marker through

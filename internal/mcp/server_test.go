@@ -280,17 +280,17 @@ func TestListKeys(t *testing.T) {
 	s := openStream(t)
 	defer s.close()
 
-	_ = s.call("tools/call", `{"name":"store","arguments":{"data":"a","ttl_seconds":600,"key":"proj-x/a"}}`)
-	_ = s.call("tools/call", `{"name":"store","arguments":{"data":"b","ttl_seconds":600,"key":"proj-x/b"}}`)
+	_ = s.call("tools/call", `{"name":"store","arguments":{"data":"a","ttl_seconds":600,"key":"proj-x:a"}}`)
+	_ = s.call("tools/call", `{"name":"store","arguments":{"data":"b","ttl_seconds":600,"key":"proj-x:b"}}`)
 	_ = s.call("tools/call", `{"name":"store","arguments":{"data":"c","ttl_seconds":600,"key":"other"}}`)
 
-	resp := s.call("tools/call", `{"name":"list_keys","arguments":{"prefix":"proj-x/"}}`)
+	resp := s.call("tools/call", `{"name":"list_keys","arguments":{"prefix":"proj-x:"}}`)
 	got := toolContent(t, resp)
 	keys := got["keys"].([]any)
 	if len(keys) != 2 {
 		t.Fatalf("got %d keys, want 2: %+v", len(keys), keys)
 	}
-	if keys[0] != "proj-x/a" || keys[1] != "proj-x/b" {
+	if keys[0] != "proj-x:a" || keys[1] != "proj-x:b" {
 		t.Errorf("unexpected keys: %+v", keys)
 	}
 
