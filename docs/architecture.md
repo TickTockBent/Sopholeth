@@ -341,6 +341,25 @@ connection its parent if that connection closed, or the substrate said
 goodbye, between the welcome and the end of the handshake; it moves on to
 its next candidate.
 
+A goodbye can name up to five other substrates. What a transient does with
+them depends on when the goodbye arrives. From its parent, it dials them
+first, in the order given, when it looks for a new parent. From a substrate that turned
+its hello away (at `NODE_MAX_CHILDREN`, with no welcome), or that said
+goodbye between the welcome and the end of the handshake, the attempt has
+failed like a refused dial: the transient adds the names to the front of its
+cached candidates, goes on to whatever candidates it had left, and dials the
+new ones in its next attach cycle, after the usual backoff (5 seconds,
+doubling to 60, jittered). Each cycle dials the cached candidates first and
+the configured seeds after them. So a transient whose only seed is full
+reaches the substrate that seed names one backoff later, and two full
+substrates that name each other are each dialed once per cycle, not in a
+tight loop. A goodbye is no more trusted than the dial it answered: the
+transient takes at most 16 alternatives from one goodbye, ignores entries
+with no address or a port outside 1 to 65535, skips its own address, and
+keeps at most 16 candidates learned from substrates that turned it away. A
+wrong or stale entry costs one failed dial per cycle until a welcome
+replaces the cached candidates.
+
 A gossip frame names its type on the envelope and again in its payload. A
 node does not send a message type that has no envelope type, and it drops a
 received frame whose two types disagree or whose type it does not know,

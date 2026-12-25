@@ -460,9 +460,27 @@
     gossip when no seed takes children, and each time returns a value
     written on a peer through `retrieve` over stdio.
 
-  Tests only. One gap is recorded as a skipped test: a transient turned away
-  at a full substrate does not dial the alternatives in that goodbye. It
-  reaches another substrate only through its own seeds or an earlier welcome.
+  Tests only. They found one gap, since fixed (CLO-886, below): a transient
+  turned away at a full substrate did not dial the alternatives in that
+  goodbye, and reached another substrate only through its own seeds or an
+  earlier welcome.
+- Follow the alternatives of a substrate that turns a transient away
+  (CLO-886). A substrate at `NODE_MAX_CHILDREN` answers a hello with a
+  goodbye that names other substrates, and no welcome. The transient failed
+  that handshake and dropped the names, so one whose only seed was full
+  redialed that seed every backoff for as long as it stayed full. It now
+  keeps them with its cached candidates, the same place it keeps the
+  alternatives of a goodbye that follows a welcome, newest first, and dials
+  them in its next attach cycle, before its seeds. Being turned away still
+  counts as a failed attempt, so the transient waits out the usual backoff
+  first, and two full substrates that name each other get one dial each per
+  cycle plus the seed, with the backoff doubling to its cap in between. A
+  transient now takes at most 16 alternatives from any one goodbye
+  (`tree.MaxGoodbyeAlternatives`; a substrate sends at most 5) and ignores
+  entries with no address or a port outside 1 to 65535, on all three paths a
+  goodbye can arrive by; the candidates kept from substrates that turned it
+  away are capped at the same 16. A goodbye with no welcome and nothing
+  usable to follow fails the handshake as before. No wire change.
 
 ### Storage
 

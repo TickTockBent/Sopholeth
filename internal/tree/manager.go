@@ -7,7 +7,8 @@
 // Transient nodes (NODE_INBOUND=false) dial a substrate's /v1/ws after HTTP
 // bootstrap, send hello, parse welcome, and cache the substrate's topology as
 // fallback candidates. When the parent connection drops, a three-layer reattach
-// loop tries goodbye-supplied alternatives → cached topology → seed list, with
+// loop tries goodbye-supplied alternatives → cached topology (which also
+// holds the alternatives of a substrate that turned it away) → seed list, with
 // exponential backoff between full cycles.
 //
 // Replication traffic crosses an attachment in one direction only: a
@@ -63,6 +64,15 @@ const (
 
 	// AttachTimeout is the default timeout for the hello/welcome handshake.
 	AttachTimeout = 10 * time.Second
+
+	// MaxGoodbyeAlternatives bounds what a transient takes from a goodbye.
+	// A substrate names at most 5 alternatives, but a goodbye comes from
+	// whoever answered the dial, so the transient keeps only the first
+	// MaxGoodbyeAlternatives usable ones of each goodbye, and the candidate
+	// list that the goodbyes of substrates that turned it away add to never
+	// grows past the same number (CLO-886). Every kept alternative costs at
+	// most one failed dial per attach cycle.
+	MaxGoodbyeAlternatives = 16
 
 	// redirectCloseDelay gives a rejected hello time to receive the goodbye
 	// frame before the substrate hangs up the socket.
@@ -615,6 +625,10 @@ func (m *Manager) attach(ctx context.Context, conn *ws.Connection, timeout time.
 		case ws.AttachmentTypeGoodbye:
 			var goodbye ws.GoodbyePayload
 			decodeErr := json.Unmarshal(msg.Payload, &goodbye)
+			// The one place a goodbye's alternatives enter the manager,
+			// whichever of the three points of the connection's life the
+			// goodbye arrives at.
+			goodbye.AlternativeParents = usableGoodbyeAlternatives(goodbye.AlternativeParents)
 			m.mu.Lock()
 			if !activated {
 				if decodeErr == nil {
@@ -687,6 +701,21 @@ func (m *Manager) attach(ctx context.Context, conn *ws.Connection, timeout time.
 		select {
 		case welcome = <-welcomeCh:
 		default:
+			// Turned away: a substrate at its child limit answers the hello
+			// with a goodbye that names other substrates, and no welcome.
+			// Keep those names where the goodbye that follows a welcome
+			// keeps its own (below), in the reattach loop's cached layer,
+			// newest first. This attempt still fails like a refused dial,
+			// so the loop reaches them after its backoff and two full
+			// substrates that name each other cannot make it spin
+			// (CLO-886).
+			m.mu.Lock()
+			if goodbyeInHandshake != nil && len(goodbyeInHandshake.AlternativeParents) > 0 {
+				m.lastKnownAlts = firstAlternatives(
+					mergeAlternatives(goodbyeInHandshake.AlternativeParents, m.lastKnownAlts),
+					MaxGoodbyeAlternatives)
+			}
+			m.mu.Unlock()
 			return abandon(errors.New("substrate attachment failed (goodbye or close)"))
 		}
 	case <-time.After(timeout):
@@ -765,6 +794,33 @@ func mergeAlternatives(first, rest []ws.AlternativeParent) []ws.AlternativeParen
 	return merged
 }
 
+// usableGoodbyeAlternatives returns the first MaxGoodbyeAlternatives entries
+// of a goodbye's alternatives that can be dialed at all: an address and a
+// port in range. Nothing else about an entry is checked, because nothing
+// else can be: a wrong address costs one failed dial.
+func usableGoodbyeAlternatives(offered []ws.AlternativeParent) []ws.AlternativeParent {
+	var usable []ws.AlternativeParent
+	for _, alternative := range offered {
+		if len(usable) == MaxGoodbyeAlternatives {
+			break
+		}
+		if alternative.Address == "" || alternative.HTTPPort <= 0 || alternative.HTTPPort > 65535 {
+			continue
+		}
+		usable = append(usable, alternative)
+	}
+	return usable
+}
+
+// firstAlternatives returns at most limit entries from the front of
+// alternatives.
+func firstAlternatives(alternatives []ws.AlternativeParent, limit int) []ws.AlternativeParent {
+	if len(alternatives) > limit {
+		return alternatives[:limit]
+	}
+	return alternatives
+}
+
 // StartAttach attaches a transient to a substrate in the background and
 // keeps trying until one accepts or the manager stops (#175). It runs the
 // reattach loop with no goodbye-supplied alternatives, so the first attach
@@ -816,7 +872,8 @@ func (m *Manager) reattachLoop(supplied []ws.AlternativeParent) {
 			supplied = nil
 		}
 
-		// Layer 2: cached welcome topology.
+		// Layer 2: cached welcome topology, and the alternatives named by
+		// substrates that turned this transient away in an earlier cycle.
 		m.mu.Lock()
 		cached := append([]ws.AlternativeParent(nil), m.lastKnownAlts...)
 		m.mu.Unlock()
