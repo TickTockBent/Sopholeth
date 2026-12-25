@@ -360,6 +360,14 @@
   Any number of refused writes leave at most one sweep pending, the sweep
   works in the same 256-entry batches as before, and a full store of live
   entries never wakes the sweeper. No new setting.
+- Refuse writes to a closed store (#177). `MemoryStore.Put` after `Close`
+  stored the entry as usual, although the sweeper that would remove it at
+  expiry had stopped and stream subscribers were gone. It now returns
+  `ErrStoreClosed` and changes nothing; reads still answer from what the
+  store held. `ClusterNode.Stop` closes the store, so a client or peer write
+  that reaches a node after `Stop` gets that error (HTTP `500`) and is not
+  stored. In a normal shutdown the HTTP server has stopped taking requests
+  before `Stop` runs.
 - Add tests that fail when a request stalls behind the store lock (#280).
   Two earlier versions of the bounded storage paths held the lock for a whole
   pass and still passed every test. The new tests count work per lock hold

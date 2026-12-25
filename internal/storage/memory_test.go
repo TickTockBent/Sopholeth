@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -368,4 +369,30 @@ func TestConcurrentReadWithExpiration(t *testing.T) {
 
 	wg.Wait()
 	// If we get here without a race detector panic, the fix for #8 is working
+}
+
+// TestPutAfterCloseIsRefused covers #177: what Put does on a closed store was
+// undefined. It stored the entry, which nothing would ever sweep.
+func TestPutAfterCloseIsRefused(t *testing.T) {
+	store := NewMemoryStore(1024)
+	if err := store.Put("before-close", []byte("kept"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	store.Close() // a second Close is harmless
+
+	for _, key := range []string{"after-close", "before-close"} {
+		if err := store.Put(key, []byte("refused"), time.Minute); !errors.Is(err, ErrStoreClosed) {
+			t.Fatalf("Put(%q) after Close = %v, want ErrStoreClosed", key, err)
+		}
+	}
+	if _, exists := store.Get("after-close"); exists {
+		t.Fatal("a write after Close was stored")
+	}
+	if value, exists := store.Get("before-close"); !exists || string(value) != "kept" {
+		t.Fatalf("entry written before Close reads %q, exists %t; want it unchanged", value, exists)
+	}
+	if store.currentBytes != entryCharge("before-close", len("kept")) {
+		t.Fatalf("refused writes changed the accounted bytes to %d", store.currentBytes)
+	}
 }

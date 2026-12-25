@@ -340,22 +340,20 @@ func TestCloseAfterWakeStopsWorkerAndLaterWakesAreHarmless(t *testing.T) {
 			entryCount(store), backlogEntries-DefaultSweepBatch)
 	}
 
-	// Refused writes after Close still try to wake a worker that is gone.
-	// They must not panic or block, and nothing sweeps on their behalf.
+	// Writes after Close are refused before the capacity check (#177), so
+	// they neither reclaim entries nor wake a worker that is gone. They must
+	// not panic or block.
 	entriesAfterClose := entryCount(store)
 	for attempt := 0; attempt < 3; attempt++ {
-		if entryCount(store) <= DefaultSweepBatch {
-			t.Fatalf("only %d entries left; the test needs a backlog past the reclaim cap", entryCount(store))
-		}
-		if err := store.Put("oversized", oversizedValue, time.Minute); !errors.Is(err, ErrStoreFull) {
-			t.Fatalf("oversized Put after Close returned %v, want ErrStoreFull", err)
+		if err := store.Put("oversized", oversizedValue, time.Minute); !errors.Is(err, ErrStoreClosed) {
+			t.Fatalf("oversized Put after Close returned %v, want ErrStoreClosed", err)
 		}
 	}
 	if pending := len(store.sweepWake); pending > 1 {
 		t.Fatalf("%d pending sweeper wakes after Close, want at most 1", pending)
 	}
-	if swept := entriesAfterClose - entryCount(store); swept > 3*DefaultSweepBatch {
-		t.Fatalf("%d entries removed after Close, more than the three writes' own reclaims", swept)
+	if removed := entriesAfterClose - entryCount(store); removed != 0 {
+		t.Fatalf("%d entries removed by writes after Close, want none", removed)
 	}
 }
 
@@ -379,8 +377,10 @@ func TestCloseDuringWokenSweepUnderConcurrentRefusedWrites(t *testing.T) {
 			go func() {
 				defer writerGroup.Done()
 				for attempt := 0; attempt < 4; attempt++ {
-					if err := store.Put("oversized", oversizedValue, time.Minute); !errors.Is(err, ErrStoreFull) {
-						t.Errorf("oversized Put returned %v, want ErrStoreFull", err)
+					// Full before Close, closed after it.
+					err := store.Put("oversized", oversizedValue, time.Minute)
+					if !errors.Is(err, ErrStoreFull) && !errors.Is(err, ErrStoreClosed) {
+						t.Errorf("oversized Put returned %v, want ErrStoreFull or ErrStoreClosed", err)
 					}
 				}
 			}()
