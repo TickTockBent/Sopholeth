@@ -576,6 +576,30 @@
   fragments, so an oversize message is refused before its payload is read;
   the sender is disconnected with close code 1009. It is the same value as
   the HTTP request body cap, and both now come from one constant.
+- Re-learn a live peer after a wrongful eviction in meshes larger than the
+  replication factor (#165). A node asked for peer lists only while it had
+  fewer than replication factor − 1 peers. In a larger mesh, a link that
+  failed in one direction for three health-check rounds made both ends evict
+  each other (one end's `PONG`s travel the failed direction), each kept
+  enough other peers, and neither learned the other again until one of them
+  restarted: writes between the two stopped for good.
+  - Every 10 topology ticks (5 minutes, from a random first tick) a node
+    with enough peers now sends one `SYNC_REQUEST` to one randomly chosen
+    peer. A `PING` from a sender the node does not list makes it send that
+    request on its next tick, so a pair that lost each other is restored
+    within a round of the first one re-learning the other. The `PING` adds
+    no peer.
+  - An answer to a `SYNC_REQUEST` no longer names a peer whose last health
+    check failed. A dead peer is therefore not passed back to a node that
+    has just evicted it.
+  - Cost in a healthy mesh of 12: 264 `PING`s and `PONG`s per tick as
+    before, plus 12 requests and 132 announcements per 10 ticks (14.4 per
+    tick, about 5%).
+  - No new message type, wire field or setting. A re-learned peer gets
+    writes made from then on; nothing it missed is sent again. A peer that
+    others reach and this node cannot is re-learned once per interval and
+    evicted again three rounds later while the fault lasts. See
+    [re-learning an evicted peer](docs/architecture.md#re-learning-an-evicted-peer).
 - Stop answering peers inline on the gossip handler (CLO-718). A `PING`'s
   `PONG` and the `SYNC` announcements that answer a `SYNC_REQUEST` are now
   queued on the bounded send dispatcher, like PUTs and ACKs. Before, a
