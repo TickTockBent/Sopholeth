@@ -8,12 +8,12 @@ The dashboard uses `DASHBOARD_STATE_DIR` for its own state.
 | Variable | HTTP node default | Purpose |
 | --- | --- | --- |
 | `NODE_HTTP_PORT` | `8080` | HTTP API, gossip, and WebSocket port. `0` lets the operating system pick a free port; see [listener binding](#listener-binding). |
-| `NODE_ID` | Generated | Node identifier. Use distinct IDs within a deployment. A generated ID changes on every start; set a fixed one for any node others rely on. |
+| `NODE_ID` | Generated | Node identifier, at most 128 bytes. Use distinct IDs within a deployment. A generated ID changes on every start; set a fixed one for any node others rely on. |
 | `NODE_HTTP_ORIGIN` | Empty | External HTTP(S) origin for API/gossip behind a proxy; public roots must match their signed HTTPS origin. |
 | `NODE_ADDRESS` | `localhost` | Advertised hostname or address peers use to reach this node. A standalone node binds every interface whatever this is; see [listener binding](#listener-binding) for MCP mode. |
 | `NODE_NETWORK` | `public` | Signed public discovery or `private` manual discovery. |
 | `NODE_PEERS` | Empty | Comma-separated bootstrap seeds, as bare `host:httpPort` or explicit HTTP(S) origins. |
-| `NODE_ENCLAVE` | `default` | Data replication boundary. |
+| `NODE_ENCLAVE` | `default` | Data replication boundary. The name is at most 128 bytes. |
 | `NODE_INBOUND` | `false` | Accept WebSocket children when `true`; otherwise attach outbound on private networks when seeds are available, retrying with jittered backoff (5s doubling to 60s) until a substrate accepts. Advertised to peers as `inbound`, so transients skip nodes that accept no children. Public outbound attachment is deferred. |
 | `NODE_MAX_CHILDREN` | `100` | Substrate attachment limit; `0` disables attachments. |
 | `NODE_GOSSIP_PORT` | `9090` | Legacy advertised metadata; no listener binds this port. |
@@ -30,6 +30,11 @@ the record outright. Embedded MCP nodes are exempt from the warning.
 Peers refuse a record whose `NODE_ID` or `NODE_ENCLAVE` is longer than 128
 bytes or holds a control character, whose `NODE_ADDRESS` is longer than 253
 bytes, or whose `NODE_HTTP_ORIGIN` is longer than 300 bytes.
+
+A node whose own `NODE_ID` or `NODE_ENCLAVE` is longer than 128 bytes does not
+start, in standalone and `--mcp` mode alike: it exits with a message that
+names the setting and the limit, before it contacts any peer. The other
+limits above are not checked at startup.
 
 Private mode disables public HTTPS discovery; it does not add authentication
 or bind to loopback. An enclave is a replication boundary, not an

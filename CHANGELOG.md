@@ -321,6 +321,22 @@
   could end the process at once, with no shutdown. A signal received from
   that line on now waits until the handler starts and begins a normal
   shutdown. A signal earlier in startup still ends the process at once.
+- Refuse to start with a `NODE_ID` or `NODE_ENCLAVE` longer than 128 bytes
+  (CLO-890). Peers have refused a peer record with a longer ID or enclave
+  name since #211, so such a node started, was listed by no peer, and logged
+  nothing about it. It now exits at startup with a message that names the
+  setting and the limit, before it contacts any peer, in standalone and
+  `--mcp` mode alike. The limits are the ones peers apply
+  (`gossip.MaxNodeIDBytes`, `gossip.MaxEnclaveBytes`).
+- Close the parent connection a new one replaces (CLO-890).
+  `tree.Manager.Attach` on a manager that already had a parent made the new
+  connection the parent and left the old one open: its substrate kept the
+  transient as a child and kept sending it writes until the manager stopped.
+  The replaced connection is now closed with `1000`, as a substrate closes
+  the connection a new hello under the same node ID replaces, and no
+  reattach starts. The node itself attaches only through the reattach loop,
+  which runs when there is no parent, so this was reached through `Attach`
+  directly. Reconnect and backoff behaviour is unchanged.
 - Generate node IDs and keys from random bytes only (CLO-395). A node started
   without `NODE_ID` took `node-<nanosecond clock>`, so two nodes started in
   the same clock tick shared an ID; it now takes `node-` and 16 random hex
@@ -753,6 +769,19 @@
   now names the field and the type it should hold, and nothing the peer
   chose. The connection is closed with `1003` as before. No stored value was
   involved: a hello carries none.
+- Do not repeat a refused WebSocket welcome in the log either (CLO-890). A
+  transient logged the JSON decoder's own message when the welcome from the
+  substrate it dialled did not decode, with the same repeated number. The
+  `Welcome payload decode failed` line now names the field and the type it
+  should hold. The hello and welcome lines share one function
+  (`ws.DescribeDecodeError`). The attach attempt fails as before.
+- Log a WebSocket gossip frame that is dropped because its payload does not
+  decode (CLO-890). A PUT frame whose `data` was not base64, or any gossip
+  frame with a field of the wrong type, was dropped with no log line. The
+  node now logs one warning with the frame type, the sender's node ID, the
+  field that did not decode and the length of the key. The line holds no
+  part of the data, the key or the message ID, and not the decoder's own
+  message. The frame is dropped and the connection kept, as before.
 - Finish the opacity and local-lifetime tests (#183). No node behaviour
   changes beyond the hello log line above.
   - Duplicate, late and delayed copies, under the policy of #152. A second
@@ -1324,6 +1353,14 @@
   preserving known write outcomes. Add command-specific help.
 - Add `internal/client`, the reusable node API client the CLI is built on,
   and `internal/client/clienttest`, an in-memory node for tests.
+- Make the test node in `internal/client/clienttest` answer uncleaned paths
+  as the node does (CLO-890). It routed with an `http.ServeMux`, so a path
+  with a doubled slash or a dot segment got the `307` the node stopped
+  sending in CLO-887, and a client test could pass on a request the node
+  refuses. It now matches the path as sent: under `/v1/data/` the rest of
+  the path is the key (`400` for a key with a `/`, `400` for a PUT of `.` or
+  `..`, `404` for a read of them), and any other unknown path answers `404`.
+  Clean paths answer as before. No node or client behaviour changes.
 
 ### Websites
 

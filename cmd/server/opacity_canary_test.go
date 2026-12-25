@@ -639,6 +639,14 @@ func runOpacityCanary(t *testing.T, clusterSecret string) {
 	}); err != nil {
 		t.Fatalf("send non-base64 PUT frame: %v", err)
 	}
+	// The data decodes and a later field does not, so the node holds the
+	// decoded value when it drops the frame and writes its log line.
+	childDecodedThenRefused := newCanary("WebSocket PUT frame whose data decodes and whose TTL does not (dropped)", canaryBytes)
+	if err := child.SendAttachment(ws.AttachmentTypePut, json.RawMessage(
+		`{"type":"PUT","from":"canary-child","key":"canary-child-decoded-then-refused","message_id":"canary-child-decoded-then-refused-message",`+
+			`"data":"`+base64.StdEncoding.EncodeToString(childDecodedThenRefused.value)+`","ttl":99999999999999999999}`)); err != nil {
+		t.Fatalf("send PUT frame with an undecodable TTL: %v", err)
+	}
 	childUnknownEnvelope := newCanary("WebSocket frame of an unknown envelope type (dropped)", canaryBytes)
 	if err := child.SendAttachment(ws.AttachmentType("canary-envelope"), map[string]any{
 		"type": "PUT", "key": "canary-child-unknown-envelope", "data": childUnknownEnvelope.value,
@@ -655,10 +663,18 @@ func runOpacityCanary(t *testing.T, clusterSecret string) {
 	// The substrate handles a child's frames in order, so once it has
 	// learned the barrier peer it has handled every frame above.
 	sendFrameBarrier(t, child, writer.clusterNode, "canary-barrier-peer")
-	for _, refusedKey := range []string{"canary-child-put", "canary-child-malformed", "canary-child-not-base64", "canary-child-unknown-envelope", "canary-child-unknown-type"} {
+	for _, refusedKey := range []string{"canary-child-put", "canary-child-malformed", "canary-child-not-base64", "canary-child-decoded-then-refused", "canary-child-unknown-envelope", "canary-child-unknown-type"} {
 		if _, found := writer.clusterNode.Get(refusedKey); found {
 			t.Errorf("the substrate stored %q from a child's frame; a child sends no writes up the pipe", refusedKey)
 		}
+	}
+	// The three frames whose payload does not decode are each dropped with
+	// a warn line (CLO-890). Count the lines, so the check of the log at
+	// the end of the test is known to have read them.
+	const undecodableFrameLine = "dropped, payload does not decode"
+	if dropLines := strings.Count(capturedLogs.String(), undecodableFrameLine); dropLines != 3 {
+		t.Errorf("the log has %d %q lines for 3 frames whose payload does not decode; the log check would pass whatever such a line carried",
+			dropLines, undecodableFrameLine)
 	}
 
 	// --- Signed gossip only: messages that fail authentication ---
