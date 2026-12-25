@@ -31,6 +31,39 @@
 
 ### HTTP ingress
 
+- Bound header, body, response and idle time and cap connections on the node
+  HTTP server (#219). The server set no timeouts and accepted any number of
+  connections, so a client could hold connections open indefinitely by
+  sending headers or a body a byte at a time, by never reading a response,
+  or by leaving keep-alive connections idle. The per-request rate limit never
+  saw these, because no request had completed.
+  - Fixed timeouts: 10 s for the request line and headers, 30 s for the whole
+    request including its body, 60 s from the end of the headers for the
+    response (the 30-second handler timeout plus 30 s to write), and 120 s
+    for an idle keep-alive connection.
+  - The request line and headers are limited to 6 × `NODE_MAX_KEY_BYTES` +
+    8 KiB (14 KiB by default, down from Go's 1 MiB); more is answered `431`.
+  - New caps on open connections: `NODE_MAX_CONNECTIONS` (default 1024) for
+    the node and `NODE_MAX_CONNECTIONS_PER_CLIENT` (default 256) per IPv4
+    address or IPv6 `/64` of the TCP peer. Over the node cap a connection is
+    answered `503`, over the client cap `429`, with `Retry-After: 1`, and
+    closed. Refusals are counted in `http_global_refused_connections_total`
+    and `http_client_refused_connections_total`; `http_open_connections` is
+    the current count. Connections from a trusted proxy count toward the node
+    cap only. Peer connections are counted like any other.
+  - A `PUT` waiting for quorum, `/v1/stream` and `/v1/ws` attachments are not
+    cut off by the response timeout: a `PUT` starts a fresh write deadline
+    when it answers, the stream keeps its 5 s per event, and the WebSocket
+    upgrade clears the HTTP deadlines.
+  - Compatibility: a client that takes more than 30 s to send a request,
+    has not finished reading the response 60 s after sending its headers, or
+    sends more than about 14 KiB of headers is now cut off. A response that cannot be written
+    within its deadline is truncated, which includes a very large unpaged
+    `/v1/keys` listing on a slow link; page with `limit`. Idle connections
+    are closed after 120 s; clients that reuse connections should retry a
+    request that fails on a closed connection. A node behind a proxy that
+    opens more than 1024 upstream connections, or a load generator holding
+    more than 256 connections from one address, needs the caps raised.
 - Rebuild the HTTP rate limiter (#221, #159).
   - Forwarding headers are believed only from a trusted proxy.
     `NODE_TRUST_PROXY` now takes `false`, `true` (loopback and

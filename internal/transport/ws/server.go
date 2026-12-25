@@ -2,6 +2,7 @@ package ws
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/gorilla/websocket"
 
@@ -31,6 +32,13 @@ func Handler(clusterSecret string, allowOrigin func(*http.Request) bool, onAccep
 			// Upgrader.Upgrade has already written the HTTP error response.
 			logging.Warn("WebSocket upgrade failed: %v", err)
 			return
+		}
+		// The HTTP server sets read and write deadlines on its connections
+		// (#219), and an attachment must outlive them. net/http clears both
+		// when it hands a connection over, but the Hijacker contract leaves
+		// that to the caller, so do not depend on it.
+		if err := ws.NetConn().SetDeadline(time.Time{}); err != nil {
+			logging.Warn("WebSocket upgrade: clearing HTTP deadlines failed: %v", err)
 		}
 		// Run onAccept before the read loop starts, so handlers it registers
 		// see the first frame. A hello sent right after the upgrade was
