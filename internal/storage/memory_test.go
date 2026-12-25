@@ -188,7 +188,7 @@ func TestScan(t *testing.T) {
 
 	time.Sleep(100 * time.Millisecond)
 
-	keys := store.Scan()
+	keys := store.ScanPage("", "", 0)
 	if len(keys) != 2 {
 		t.Fatalf("Scan returned %d keys, want 2", len(keys))
 	}
@@ -391,7 +391,7 @@ func TestConcurrentReadWrite(t *testing.T) {
 			for j := 0; j < iterations; j++ {
 				store.Get("key")
 				store.GetWithMetadata("key")
-				store.Scan()
+				store.ScanPage("", "", 0)
 			}
 		}()
 	}

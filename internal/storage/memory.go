@@ -45,8 +45,9 @@ const (
 	// subscribers, connections and the Go runtime are not counted.
 	EntryOverheadBytes = 256
 
-	// MaxScanPageLimit caps the page size honored by HTTP keysHandler;
-	// defined here as a storage-level reference constant.
+	// MaxScanPageLimit caps the page size honored by HTTP keysHandler and
+	// is the page size of the MCP list_keys walk; defined here as a
+	// storage-level reference constant.
 	MaxScanPageLimit = 1000
 )
 
@@ -406,23 +407,6 @@ func (m *MemoryStore) Range(fn func(key string, ttl int) bool) {
 		remainingTTL := int(entry.ExpiresAt.Sub(now).Seconds())
 		return fn(key, remainingTTL)
 	})
-}
-
-// Scan returns all non-expired keys in lexicographic order.
-func (m *MemoryStore) Scan() []string {
-	m.mutex.RLock()
-	defer m.mutex.RUnlock()
-
-	now := m.now()
-	var keys []string
-	m.keyIndex.walkWhile(func(key string) bool {
-		if entry, exists := m.data[key]; exists && now.Before(entry.ExpiresAt) {
-			keys = append(keys, key)
-		}
-		return true
-	})
-
-	return keys
 }
 
 // ScanPage returns at most limit non-expired keys in lexicographic order,

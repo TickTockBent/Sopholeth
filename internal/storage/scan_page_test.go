@@ -338,15 +338,15 @@ func TestExpiryHeapNoLeakOnOverwrite(t *testing.T) {
 	}
 }
 
-// TestScanKeepsExpiredUntilSwept documents the visibility contract: Scan
+// TestScanKeepsExpiredUntilSwept documents the visibility contract: ScanPage
 // skips expired entries even before the sweeper runs.
 func TestScanKeepsExpiredUntilSwept(t *testing.T) {
 	store, clock := newClockStore(t)
 
 	_ = store.Put("x", []byte("v"), time.Second)
 	clock.Add(int64(2 * time.Second))
-	if got := store.Scan(); len(got) != 0 {
-		t.Fatalf("Scan = %v after expiry, want empty", got)
+	if got := store.ScanPage("", "", 0); len(got) != 0 {
+		t.Fatalf("ScanPage = %v after expiry, want empty", got)
 	}
 	store.sweepExpired(0)
 }

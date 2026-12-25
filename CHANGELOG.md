@@ -124,6 +124,15 @@
   on with the next line. The value limit (`NODE_MAX_VALUE_BYTES`) still
   applies to the decoded `data` of a `store`; see
   [MCP defaults](docs/configuration.md#mcp-defaults).
+- Read MCP `list_keys` in pages of 1,000 keys (#291). The tool walked every
+  live key under one store read lock, so a large keyspace held writers up for
+  the whole walk. It now reads the way `/v1/keys` without a limit does and
+  frees the lock between pages. Keys and their lexicographic order are
+  unchanged, and the prefix is applied by the store instead of afterwards.
+  The listing is no longer one snapshot: a key written or expired during the
+  walk may or may not appear. A listing with no keys is now always `[]`; an
+  empty store used to give `null`. The unpaged `Scan` is removed from the
+  store and the cluster node.
 
 ### Node lifecycle
 
