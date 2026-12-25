@@ -396,3 +396,50 @@ func TestPutAfterCloseIsRefused(t *testing.T) {
 		t.Fatalf("refused writes changed the accounted bytes to %d", store.currentBytes)
 	}
 }
+
+// TestPutRefusesNonPositiveTTL covers #177: Put took any TTL. With zero or a
+// negative one it stored an entry that was expired on arrival: no read
+// returned it, it counted against capacity until the next sweep, a stream
+// subscriber was told of a put, and an overwrite made a live key vanish.
+// Every caller in the node clamps the TTL first; the store now refuses the
+// write itself and changes nothing.
+func TestPutRefusesNonPositiveTTL(t *testing.T) {
+	store := newMemoryStoreWithoutWorker(0)
+	defer store.Close()
+	if err := store.Put("live", []byte("kept"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	_, subscription, err := store.Subscribe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer subscription.Close()
+	accountedBytesBefore := store.currentBytes
+
+	for _, refusedTTL := range []time.Duration{0, -time.Nanosecond, -time.Hour} {
+		for _, key := range []string{"new-key", "live"} {
+			if err := store.Put(key, []byte("refused"), refusedTTL); !errors.Is(err, ErrInvalidTTL) {
+				t.Errorf("Put(%q) with TTL %v = %v, want ErrInvalidTTL", key, refusedTTL, err)
+			}
+		}
+	}
+
+	if value, exists := store.Get("live"); !exists || string(value) != "kept" {
+		t.Errorf("live entry reads %q, exists %t after refused overwrites; want it unchanged", value, exists)
+	}
+	if entryCount, heapLength := len(store.data), len(store.expiryHeap); entryCount != 1 || heapLength != 1 {
+		t.Errorf("store holds %d entries and %d heap slots after refused writes, want 1 and 1", entryCount, heapLength)
+	}
+	if store.currentBytes != accountedBytesBefore {
+		t.Errorf("refused writes changed the accounted bytes from %d to %d", accountedBytesBefore, store.currentBytes)
+	}
+	select {
+	case event := <-subscription.Events():
+		t.Errorf("a refused write was published to the stream: %+v", event)
+	default:
+	}
+
+	if err := store.Put("shortest", []byte("accepted"), time.Nanosecond); err != nil {
+		t.Fatalf("Put with the smallest positive TTL = %v, want it accepted", err)
+	}
+}
