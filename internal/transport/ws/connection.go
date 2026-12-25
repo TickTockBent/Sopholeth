@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -52,6 +51,16 @@ const (
 	gossipQueueSize = 64
 )
 
+// ErrConnectionClosed is returned by a send on a connection that has been
+// torn down, by either side. Nothing was written: the caller must not treat
+// the message as sent (#178).
+var ErrConnectionClosed = errors.New("websocket connection closed")
+
+// ErrUnknownMessageType is returned by SendGossip for a gossip message type
+// that has no WebSocket envelope type. The message is not sent; it is never
+// relabelled as some other type (#178).
+var ErrUnknownMessageType = errors.New("gossip message type has no WebSocket envelope type")
+
 // MaxFrameBytes caps the size of one inbound WebSocket message, counted
 // across all of its fragments. Every Connection, substrate side and
 // transient side, enforces it. gorilla checks it against each frame header
@@ -75,6 +84,11 @@ type Connection struct {
 	writeMu   sync.Mutex
 	closeOnce sync.Once
 	closed    atomic.Bool
+	// localClose is the code and reason this side closed with (Close or
+	// Terminate), set before the socket is closed. The read loop reports it
+	// to the close handlers when it is set by the time the read ends
+	// (#178).
+	localClose atomic.Pointer[closeIntent]
 
 	// done is closed once the connection is torn down, by either side. It
 	// stops the gossip writer goroutine.
@@ -109,6 +123,12 @@ type Connection struct {
 	remoteMu      sync.RWMutex
 	remoteNodeID  string
 	remoteEnclave string
+}
+
+// closeIntent is the code and reason of a locally initiated close.
+type closeIntent struct {
+	code   int
+	reason string
 }
 
 // NewConnection wraps an open *websocket.Conn. The Connection takes ownership
@@ -210,9 +230,9 @@ func (c *Connection) OnError(fn func(error)) {
 // (gossip + hello/welcome/goodbye). The returned function removes this
 // subscription; multiple subscribers fire in registration order.
 //
-// The tree-manager attach handshake uses this to register a temporary
-// welcome/goodbye-waiting handler that it removes once welcome arrives, then
-// registers a long-lived goodbye-handling subscription.
+// The tree-manager attach handshake registers one welcome/goodbye handler
+// before it sends hello and keeps it for the life of the connection; it
+// removes the handler only if the handshake fails.
 func (c *Connection) AddAttachmentHandler(fn func(*AttachmentMessage)) (remove func()) {
 	id := c.handlerSeq.Add(1)
 	c.handlersMu.Lock()
@@ -280,12 +300,19 @@ func (c *Connection) SetRemote(nodeID, enclave string) {
 func (c *Connection) IsClosed() bool { return c.closed.Load() }
 
 // SendGossip serializes msg into a SimpleMessage payload, wraps it in an
-// AttachmentMessage of the matching gossip type, and writes it.
+// AttachmentMessage of the matching gossip type, and writes it. It returns
+// ErrConnectionClosed on a connection that is torn down and
+// ErrUnknownMessageType for a message type with no envelope type; in both
+// cases nothing is written.
 func (c *Connection) SendGossip(msg *gossip.Message) error {
 	if c.closed.Load() {
-		return nil
+		return ErrConnectionClosed
 	}
-	return c.SendAttachment(gossipTypeFor(msg.Type), messageToWire(msg))
+	envelopeType, known := gossipTypeFor(msg.Type)
+	if !known {
+		return fmt.Errorf("%w: %q", ErrUnknownMessageType, msg.Type)
+	}
+	return c.SendAttachment(envelopeType, messageToWire(msg))
 }
 
 // QueueGossip hands msg to this connection's writer goroutine and returns
@@ -298,6 +325,12 @@ func (c *Connection) SendGossip(msg *gossip.Message) error {
 // handlers run, and QueueGossip returns false. A transient that is dropped
 // this way reattaches and receives later writes. QueueGossip also returns
 // false on a closed connection.
+//
+// True means queued, not delivered. A message still in the queue when the
+// connection is torn down is dropped, and one of a type SendGossip refuses is
+// dropped with a warning; neither is reported to the caller. Nothing counts
+// or acknowledges a queued message as delivered: an ACK is the receiver's
+// own message, sent over HTTP gossip.
 func (c *Connection) QueueGossip(msg *gossip.Message) bool {
 	if c.closed.Load() {
 		return false
@@ -321,7 +354,17 @@ func (c *Connection) gossipWriter() {
 		case <-c.done:
 			return
 		case msg := <-c.gossipQueue:
-			if err := c.SendGossip(msg); err != nil {
+			err := c.SendGossip(msg)
+			switch {
+			case err == nil:
+			case errors.Is(err, ErrUnknownMessageType):
+				// The message is at fault, not the socket: drop it and keep
+				// the connection.
+				logging.Warn("WebSocket to %q: dropped queued %s: %v", c.RemoteNodeID(), msg.MessageID, err)
+			case errors.Is(err, ErrConnectionClosed):
+				logging.Debug("WebSocket to %q: connection closed, dropping queued %s", c.RemoteNodeID(), msg.MessageID)
+				return
+			default:
 				logging.Debug("WebSocket to %q: queued send failed, disconnecting: %v", c.RemoteNodeID(), err)
 				c.Terminate()
 				return
@@ -339,10 +382,11 @@ func (c *Connection) markDone() {
 }
 
 // SendAttachment marshals payload, signs it with the cluster secret when set,
-// and writes the framed envelope.
+// and writes the framed envelope. On a connection that is torn down it writes
+// nothing and returns ErrConnectionClosed.
 func (c *Connection) SendAttachment(t AttachmentType, payload any) error {
 	if c.closed.Load() {
-		return nil
+		return ErrConnectionClosed
 	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -363,7 +407,7 @@ func (c *Connection) writeFrame(frame []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.closed.Load() {
-		return nil
+		return ErrConnectionClosed
 	}
 	_ = c.ws.SetWriteDeadline(time.Now().Add(writeTimeout))
 	return c.ws.WriteMessage(websocket.TextMessage, frame)
@@ -450,18 +494,23 @@ func (c *Connection) heartbeatLoop(interval time.Duration) {
 }
 
 // Close performs a graceful close, sending a close frame with the given code
-// and reason. Idempotent.
+// and reason. Idempotent: only the first Close or Terminate takes effect.
+// The connection's close handlers receive the same code and reason, unless
+// the connection had already ended (the peer closed it, or its socket
+// failed) before this call.
 func (c *Connection) Close(code int, reason string) {
 	c.closeWith(code, reason, false)
 }
 
 // Terminate tears the connection down immediately without a close frame.
+// Close handlers receive 1006 (abnormal closure) and an empty reason.
 func (c *Connection) Terminate() {
 	c.closeWith(websocket.CloseAbnormalClosure, "", true)
 }
 
 func (c *Connection) closeWith(code int, reason string, force bool) {
 	c.closeOnce.Do(func() {
+		c.localClose.Store(&closeIntent{code: code, reason: reason})
 		c.closed.Store(true)
 		c.markDone()
 		c.closeHeartbeat()
@@ -489,7 +538,15 @@ func (c *Connection) readLoop() {
 		_, data, err := c.ws.ReadMessage()
 		if err != nil {
 			var closeErr *websocket.CloseError
-			if errors.As(err, &closeErr) {
+			if intent := c.localClose.Load(); intent != nil {
+				// This side closed first (Close or Terminate): report the
+				// code and reason it closed with. That holds even when the
+				// read ended on a close frame, because the peer answers our
+				// close frame with one of its own, which can arrive before
+				// the socket is shut and carries no reason.
+				closeCode = intent.code
+				closeReason = intent.reason
+			} else if errors.As(err, &closeErr) {
 				closeCode = closeErr.Code
 				closeReason = closeErr.Text
 			} else if errors.Is(err, websocket.ErrReadLimit) {
@@ -497,8 +554,6 @@ func (c *Connection) readLoop() {
 				closeCode = websocket.CloseMessageTooBig
 				closeReason = "frame exceeds read limit"
 				logging.Warn("WebSocket peer sent a frame over %d bytes, disconnecting", MaxFrameBytes)
-			} else if errors.Is(err, net.ErrClosed) {
-				// local Close() already recorded the intent
 			}
 			c.closed.Store(true)
 			c.markDone()
@@ -533,16 +588,37 @@ func (c *Connection) handleFrame(data []byte) {
 		}
 	}
 
-	c.fireAttachment(&env)
-
-	if isGossipType(env.Type) {
-		var wire gossip.SimpleMessage
-		if err := json.Unmarshal(env.Payload, &wire); err != nil {
-			c.fireError(fmt.Errorf("decode gossip payload: %w", err))
+	if !isGossipType(env.Type) {
+		if !isLifecycleType(env.Type) {
+			logging.Debug("WebSocket frame from %q has unknown type %q, dropping", c.RemoteNodeID(), env.Type)
 			return
 		}
-		c.fireMessage(wireToMessage(&wire))
+		c.fireAttachment(&env)
+		return
 	}
+
+	// A gossip frame names its type twice: on the envelope and in the
+	// payload. Handlers above this package act on the payload's type, so a
+	// frame whose two types disagree, or whose payload type is not a gossip
+	// type this build sends over a WebSocket, is dropped before any handler
+	// sees it (#178). Like other malformed frames it costs the peer the
+	// frame, not the connection.
+	var wire gossip.SimpleMessage
+	if err := json.Unmarshal(env.Payload, &wire); err != nil {
+		c.fireError(fmt.Errorf("decode gossip payload: %w", err))
+		return
+	}
+	payloadEnvelopeType, known := gossipTypeFor(gossip.MessageType(wire.Type))
+	if !known {
+		logging.Debug("WebSocket %s frame from %q carries unknown message type %q, dropping", env.Type, c.RemoteNodeID(), wire.Type)
+		return
+	}
+	if payloadEnvelopeType != env.Type {
+		logging.Debug("WebSocket %s frame from %q carries a %s message, dropping", env.Type, c.RemoteNodeID(), wire.Type)
+		return
+	}
+	c.fireAttachment(&env)
+	c.fireMessage(wireToMessage(&wire))
 }
 
 func (c *Connection) fireMessage(msg *gossip.Message) {

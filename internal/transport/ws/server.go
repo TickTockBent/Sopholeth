@@ -9,6 +9,23 @@ import (
 	"sopholeth/internal/logging"
 )
 
+// anyOriginUpgrader upgrades requests from any origin. An Upgrader holds only
+// configuration and is safe for concurrent use, so every handler built
+// without an origin check shares this one; the node builds a handler for each
+// /v1/ws request and used to allocate an upgrader each time (#178).
+var anyOriginUpgrader = &websocket.Upgrader{
+	CheckOrigin: func(*http.Request) bool { return true },
+}
+
+// upgraderFor returns the upgrader for an origin check: the shared one when
+// allowOrigin is nil, otherwise one that applies allowOrigin.
+func upgraderFor(allowOrigin func(*http.Request) bool) *websocket.Upgrader {
+	if allowOrigin == nil {
+		return anyOriginUpgrader
+	}
+	return &websocket.Upgrader{CheckOrigin: allowOrigin}
+}
+
 // Handler returns the HTTP handler for the /v1/ws endpoint. On successful
 // upgrade, onAccept is invoked with the wrapped Connection before its read
 // loop starts, so every handler onAccept registers sees the first frame.
@@ -18,14 +35,7 @@ import (
 // allowOrigin matches gorilla's Upgrader.CheckOrigin contract — pass nil to
 // accept any origin (the node's CORS policy is intentionally permissive; see #38).
 func Handler(clusterSecret string, allowOrigin func(*http.Request) bool, onAccept func(*Connection)) http.HandlerFunc {
-	upgrader := &websocket.Upgrader{
-		CheckOrigin: func(r *http.Request) bool {
-			if allowOrigin != nil {
-				return allowOrigin(r)
-			}
-			return true
-		},
-	}
+	upgrader := upgraderFor(allowOrigin)
 	return func(w http.ResponseWriter, r *http.Request) {
 		ws, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {

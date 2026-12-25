@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -455,21 +456,34 @@ func TestReportsClosedStateAfterClose(t *testing.T) {
 	}
 }
 
-func TestSendAfterCloseIsSilent(t *testing.T) {
-	_, client, cleanup := newPair(t, "")
-	defer cleanup()
-
-	client.Close(websocket.CloseNormalClosure, "")
-
-	// Neither call should panic or return an error.
-	if err := client.SendGossip(sampleMessage(nil)); err != nil {
-		t.Errorf("SendGossip after close: %v", err)
+// TestSendOnClosedConnectionReturnsErrConnectionClosed pins #178: a send on
+// a connection that is torn down writes nothing and says so. It used to
+// return nil, which a caller could only read as "sent". The connection is
+// closed three ways: by this side, by the peer, and by Terminate.
+func TestSendOnClosedConnectionReturnsErrConnectionClosed(t *testing.T) {
+	closers := map[string]func(server, client *Connection){
+		"closed locally": func(_, client *Connection) { client.Close(websocket.CloseNormalClosure, "") },
+		"closed by peer": func(server, _ *Connection) { server.Close(websocket.CloseNormalClosure, "") },
+		"terminated":     func(_, client *Connection) { client.Terminate() },
 	}
-	if err := client.SendAttachment(AttachmentTypeHello, HelloPayload{
-		NodeID: "n", Enclave: "d", Address: "x", HTTPPort: 0,
-		Capabilities: Capabilities{Inbound: "false"},
-	}); err != nil {
-		t.Errorf("SendAttachment after close: %v", err)
+	for name, closeConnection := range closers {
+		t.Run(name, func(t *testing.T) {
+			server, client, cleanup := newPair(t, "")
+			defer cleanup()
+
+			closeConnection(server, client)
+			client.Wait()
+
+			if err := client.SendGossip(sampleMessage(nil)); !errors.Is(err, ErrConnectionClosed) {
+				t.Errorf("SendGossip on a closed connection: %v, want ErrConnectionClosed", err)
+			}
+			if err := client.SendAttachment(AttachmentTypeHello, HelloPayload{NodeID: "n", Enclave: "d"}); !errors.Is(err, ErrConnectionClosed) {
+				t.Errorf("SendAttachment on a closed connection: %v, want ErrConnectionClosed", err)
+			}
+			if client.QueueGossip(sampleMessage(nil)) {
+				t.Error("QueueGossip on a closed connection returned true")
+			}
+		})
 	}
 }
 

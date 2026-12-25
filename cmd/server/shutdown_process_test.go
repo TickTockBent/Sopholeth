@@ -142,7 +142,10 @@ func TestStandaloneSIGTERMDrainsInFlightRequest(t *testing.T) {
 
 type childOutcome struct {
 	sawGoodbye bool
-	closeCode  int // 0 if the socket ended without a close frame
+	// closeCode is the close frame's code. gorilla reports 1006 when the
+	// socket ended without one; 0 means some other read error, such as the
+	// read deadline passing.
+	closeCode int
 }
 
 // attachWebSocketChild dials /v1/ws as a transient, completes the hello and

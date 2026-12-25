@@ -72,8 +72,9 @@ func receiveAccepted(t *testing.T, accepted <-chan *ws.Connection) *ws.Connectio
 }
 
 // readFrames reads raw frames until the socket closes and returns the
-// attachment types seen plus the close code (0 if the socket ended without
-// a close frame).
+// attachment types seen plus the close code. gorilla reports 1006 when the
+// socket ended without a close frame; 0 means some other read error, such as
+// the read deadline passing.
 func readFrames(raw *websocket.Conn, timeout time.Duration) (types []ws.AttachmentType, closeCode int) {
 	_ = raw.SetReadDeadline(time.Now().Add(timeout))
 	for {
