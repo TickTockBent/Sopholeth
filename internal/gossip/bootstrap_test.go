@@ -224,8 +224,8 @@ func TestBootstrap_SkipsSelfInSeedList(t *testing.T) {
 	selfAdvertised := fmt.Sprintf("%s:%d", p.localNode.Address, p.localNode.HTTPPort)
 
 	if err := p.Bootstrap(context.Background(), []string{
-		selfAdvertised,             // would self-bootstrap if not skipped
-		stripScheme(srvOther.URL),  // real seed
+		selfAdvertised,            // would self-bootstrap if not skipped
+		stripScheme(srvOther.URL), // real seed
 	}); err != nil {
 		t.Fatalf("bootstrap failed: %v", err)
 	}

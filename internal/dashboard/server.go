@@ -21,11 +21,11 @@ import (
 // address is configurable; binding it to a public address is the
 // operator's explicit choice.
 type Server struct {
-	orch       *Orchestrator
-	publicAddr string
+	orch         *Orchestrator
+	publicAddr   string
 	internalAddr string
-	assets     fs.FS
-	logger     *log.Logger
+	assets       fs.FS
+	logger       *log.Logger
 }
 
 // NewServer wires the orchestrator + embedded assets into an HTTP server
