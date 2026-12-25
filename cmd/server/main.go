@@ -365,6 +365,15 @@ func main() {
 	// Seeds are the addresses the node was given to bootstrap from; peers
 	// are the nodes bootstrap put in its peer table. A node whose seeds are
 	// all unreachable has seeds and no peers.
+	// Register for signals before the node says it is online, in either
+	// mode. Whoever reads that line may signal the node at once, and a
+	// signal that arrived before registration would end the process without
+	// a shutdown. A signal received from here on waits in the channel until
+	// the handler below starts. Room for two: the first starts shutdown and
+	// the second ends the process without waiting for it.
+	sigChan := make(chan os.Signal, 2)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+
 	logging.Info("Node online. Seeds: %d, peers: %d. Network: %s", len(bootstrapNodes), len(clusterNode.Topology()), network)
 	logging.Info("  Node ID: %s", nodeID)
 	logging.Info("  HTTP: :%d  Gossip: :%d  Enclave: %s", httpPort, gossipPort, clusterNode.Enclave())
@@ -443,12 +452,6 @@ func main() {
 		clusterNode.Stop()
 		cancel()
 	}
-
-	// Register for signals before the server takes its first request, in
-	// either mode. Room for two: the first starts shutdown and the second
-	// ends the process without waiting for it.
-	sigChan := make(chan os.Signal, 2)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
 	if mcpMode {
 		// MCP drives lifecycle: when the host closes stdin, we shut down.
