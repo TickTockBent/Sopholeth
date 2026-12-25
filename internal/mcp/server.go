@@ -495,7 +495,7 @@ func tools() []toolDef {
 					},
 					"key": map[string]any{
 						"type":        "string",
-						"description": "Optional custom key. If omitted, a UUID-style hex key is generated automatically. Use a custom key when you need a predictable rendezvous point with another agent.",
+						"description": "Optional custom key. If omitted, a UUID-style hex key is generated automatically. Use a custom key when you need a predictable rendezvous point with another agent. A key must not contain '/' and must not be '.' or '..'; separate namespaces with ':' or '-' (e.g., 'project-x:status'). Any other key is stored exactly as given.",
 					},
 				},
 				"required": []string{"data"},

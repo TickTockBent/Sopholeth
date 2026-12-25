@@ -55,9 +55,10 @@ events. The WebSocket transport remains a node-gossip interface.
 
 ## Key naming
 
-Keys are single URL path segments. Use `:` or `-` for structure, avoid
-`/`, and URL-encode keys when constructing requests. Prefixes are conventions;
-nodes do not understand or reserve them.
+Keys are single URL path segments. Use `:` or `-` for structure and
+URL-encode keys when constructing requests. Every write path refuses a key
+that contains `/` (see the [key rule](api.md#store)). Prefixes are
+conventions; nodes do not understand or reserve them.
 
 | Example | Purpose |
 | --- | --- |

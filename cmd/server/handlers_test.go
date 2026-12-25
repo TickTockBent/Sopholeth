@@ -742,8 +742,8 @@ func TestEmptyKeyReturns400(t *testing.T) {
 		if recorder.Code != http.StatusBadRequest {
 			t.Fatalf("%s /v1/data/: status %d, want 400", method, recorder.Code)
 		}
-		if responseBody := strings.TrimSpace(recorder.Body.String()); responseBody != "key must not be empty" {
-			t.Fatalf("%s /v1/data/: body %q, want %q", method, responseBody, "key must not be empty")
+		if responseBody := strings.TrimSpace(recorder.Body.String()); responseBody != "invalid key: a key must not be empty" {
+			t.Fatalf("%s /v1/data/: body %q, want %q", method, responseBody, "invalid key: a key must not be empty")
 		}
 	}
 }

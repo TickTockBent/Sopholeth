@@ -14,9 +14,21 @@ curl -i -X PUT -H "X-TTL: 300" --data-binary "hello" \
   http://localhost:8080/v1/data/example:message
 ```
 
-Keys occupy one URL path segment. Use `:` or `-` for namespaces, avoid
-`/`, and URL-encode keys in clients. Any writer can silently replace an
-existing value.
+A key is a non-empty string of valid UTF-8, no longer than the node's key
+limit, that is not `.` or `..` and contains no `/`. Every write path applies
+this one rule and answers with the same text (`invalid key: ...`): HTTP PUT,
+MCP `store`, peer gossip and WebSocket attachments. It is a reachability
+rule, not a naming policy: a key occupies one URL path segment of
+`/v1/data/<key>`, and it travels as a JSON string in gossip messages,
+listings and stream events, so a key outside the rule could be stored and
+then not read back under the same name. Every other key is stored exactly as
+given, never normalized, and reads back byte for byte on every path; that
+includes spaces, `%`, `+`, `?`, `#`, non-ASCII text and control characters.
+A proxy in front of a node may be stricter than the node.
+
+Use `:` or `-` for namespaces. Percent-encode the key as one path segment in
+clients (`url.PathEscape`, `encodeURIComponent`); a `/` in a key is refused
+however it is encoded. Any writer can silently replace an existing value.
 
 The default node policy allows values up to **100 KiB (102400 bytes)** and
 decoded keys up to **1 KiB (1024 bytes)**, measured in bytes rather than
@@ -28,6 +40,7 @@ peer writes. Oversized writes are rejected before storage or replication.
 | --- | --- |
 | `201 Created` | Stored locally; the node observed enough distinct peers report a stored copy to meet the quorum it fixed when the write started. |
 | `202 Accepted` | Stored locally; quorum was not confirmed before the write timeout, or before the request ended. |
+| `400 Bad Request` | The key breaks the key rule above. Nothing is stored. A path with a doubled slash or an unencoded `.` or `..` segment is redirected (`307`) to the cleaned path instead, as for any URL on the node; nothing is stored then either. |
 | `413 Request Entity Too Large` | The value, key, or ingress request body exceeds its configured limit. |
 | `507 Insufficient Storage` | The local storage capacity limit prevented the write. Capacity counts key bytes, value bytes, and a fixed per-entry overhead; see [configuration](configuration.md). |
 
@@ -224,7 +237,12 @@ sent it:
 - a `message_id` or `in_reply_to` longer than the key limit plus 64 bytes
   (1088 bytes by default, which covers the IDs older nodes built from the
   key);
-- a PUT without a `message_id` or without a `key`;
+- a PUT without a `message_id`;
+- a PUT whose `key` breaks the [key rule](#store) (empty, `.`, `..`,
+  containing `/`, or not valid UTF-8), with the text
+  `malformed gossip message: invalid key: ...`. A node running a version
+  from before this rule may still forward such a key; it is refused like any
+  other malformed PUT;
 - node IDs and an advertised peer record (`from`, `to`, and the strings in
   `node_info`) that together exceed 8 KiB.
 
@@ -269,7 +287,10 @@ bounds. Unlike HTTP, an explicit nonpositive integer is clamped to the
 minimum. A `ttl_seconds` that is not a number, or that has a fractional part
 (`600.7`; `600.0` is fine), returns a tool error, and so does a `key` that is
 not a string. An absent or empty `key` gets a generated one. A `null` `key` or
-`ttl_seconds` counts as not given.
+`ttl_seconds` counts as not given. A `key` that breaks the
+[key rule](#store) returns the tool error `store failed: invalid key: ...`
+and stores nothing. `retrieve` and `exists` do not check the rule: such a key
+cannot have been stored, so they report it missing like any absent key.
 
 The store response's expiry is an estimate taken when the write starts, so
 it does not move with the time spent waiting for quorum. Use retrieve or

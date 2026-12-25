@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"sopholeth/internal/gossip"
 )
@@ -14,6 +16,10 @@ const DefaultMaxTTLSeconds = 86400
 
 var ErrValueTooLarge = errors.New("value too large")
 var ErrKeyTooLong = errors.New("key too long")
+
+// ErrInvalidKey is returned for a key no write path accepts, whatever its
+// length. See CheckKey.
+var ErrInvalidKey = errors.New("invalid key")
 
 // ErrMalformedMessage is returned for a peer message that lacks a field its
 // type needs, or whose identifiers or peer record are longer than this node's
@@ -75,12 +81,46 @@ func (cn *ClusterNode) SetWriteLimits(limits WriteLimits) error {
 
 func (cn *ClusterNode) WriteLimits() WriteLimits { return cn.writeLimits }
 
-// ValidateKey is also used before reading a client request's body.
+// CheckKey is the key rule every write path applies (#171): a key is a
+// non-empty string of valid UTF-8 that is not "." or ".." and has no "/".
+// It is a reachability rule, not a naming policy. A node does not interpret
+// keys; it refuses the ones that could be stored and then not read back
+// under the same name:
+//
+//   - The HTTP data route /v1/data/{key} takes the key as one path segment,
+//     so it can serve neither an empty key nor one with a "/", however the
+//     client encodes it.
+//   - "." and ".." are dot segments. Clients and proxies remove them from a
+//     path before sending it (RFC 3986 section 5.2.4), and percent-encoders
+//     leave "." unescaped, so the request for such a key never arrives as
+//     one: the node's own HTTP server redirects it to another path.
+//   - Gossip messages, listings and stream events carry the key as a JSON
+//     string. JSON has no invalid UTF-8: the encoder replaces each bad byte
+//     with U+FFFD, so a replica would hold the value under a different key.
+//
+// Everything else is accepted and stored exactly as given, control
+// characters included. A key is refused or kept; it is never rewritten.
+func CheckKey(key string) error {
+	switch {
+	case key == "":
+		return fmt.Errorf("%w: a key must not be empty", ErrInvalidKey)
+	case strings.Contains(key, "/"):
+		return fmt.Errorf("%w: a key must not contain \"/\"", ErrInvalidKey)
+	case key == "." || key == "..":
+		return fmt.Errorf("%w: a key must not be \".\" or \"..\"", ErrInvalidKey)
+	case !utf8.ValidString(key):
+		return fmt.Errorf("%w: a key must be valid UTF-8", ErrInvalidKey)
+	}
+	return nil
+}
+
+// ValidateKey applies this node's key length limit and then CheckKey. It is
+// also used before reading a client request's body.
 func (cn *ClusterNode) ValidateKey(key string) error {
 	if len(key) > cn.writeLimits.MaxKeyBytes {
 		return fmt.Errorf("%w: limit is %d bytes", ErrKeyTooLong, cn.writeLimits.MaxKeyBytes)
 	}
-	return nil
+	return CheckKey(key)
 }
 
 func (cn *ClusterNode) validateWrite(key string, data []byte) error {
@@ -112,9 +152,13 @@ func (cn *ClusterNode) clampTTL(seconds int64) time.Duration {
 //     GossipEnvelopeBytes, the room the gossip body limit leaves for them. A
 //     WebSocket frame may be far larger than an HTTP gossip body, and a peer
 //     record is kept for as long as the peer is.
-//   - A PUT has a message ID and a key. PUTs are deduplicated by ID, so PUTs
-//     without one would be dropped as copies of each other, and the client
-//     API can neither write nor read an empty key.
+//   - A PUT has a message ID. PUTs are deduplicated by ID, so PUTs without
+//     one would be dropped as copies of each other.
+//   - A PUT's key passes CheckKey, the rule client writes follow (#171). A
+//     peer running an older version may still forward a key the HTTP data
+//     route cannot serve; it is refused here like any other malformed PUT.
+//     Key length is not checked here: validateWrite answers that with
+//     ErrKeyTooLong, as before.
 //
 // An empty from is not refused: such a message is handled like one from an
 // ID this node has no peer record for, which any sender can also claim.
@@ -127,8 +171,11 @@ func (cn *ClusterNode) validateInboundMessage(msg *gossip.Message) error {
 		return fmt.Errorf("%w: in_reply_to is %d bytes, limit is %d", ErrMalformedMessage, len(msg.InReplyTo), maxMessageIDBytes)
 	case msg.Type == gossip.MessageTypePut && msg.MessageID == "":
 		return fmt.Errorf("%w: a PUT must have a message_id", ErrMalformedMessage)
-	case msg.Type == gossip.MessageTypePut && msg.Key == "":
-		return fmt.Errorf("%w: a PUT must have a key", ErrMalformedMessage)
+	}
+	if msg.Type == gossip.MessageTypePut {
+		if err := CheckKey(msg.Key); err != nil {
+			return fmt.Errorf("%w: %w", ErrMalformedMessage, err)
+		}
 	}
 	envelopeBytes := len(msg.From) + len(msg.To)
 	if peerRecord := msg.NodeInfo; peerRecord != nil {

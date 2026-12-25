@@ -703,21 +703,28 @@ func (s *HTTPServer) Router() *mux.Router {
 	return r
 }
 
+// keyRefusalStatus is the status for a key ValidateKey refused: 413 for one
+// over the length limit, 400 for one no write path accepts (#171).
+func keyRefusalStatus(err error) int {
+	if errors.Is(err, cluster.ErrKeyTooLong) {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusBadRequest
+}
+
 // notFoundHandler turns the implicit 404 from gorilla/mux on slash-containing
-// and empty keys into an explicit 400 with a useful message. Keys are opaque, single-
-// segment strings (see docs/patterns.md); a request to `/v1/data/foo%2Fbar`
-// gets the path decoded by gorilla/mux to `/v1/data/foo/bar` before route
+// and empty keys into an explicit 400 with the text every write path gives
+// for such a key (cluster.CheckKey). A request to `/v1/data/foo%2Fbar` gets
+// the path decoded by gorilla/mux to `/v1/data/foo/bar` before route
 // matching, which fails the `{key}` pattern. Without this handler clients
 // see a generic 404 and can't tell whether the key expired or was malformed
 // at the wire (#91).
 func (s *HTTPServer) notFoundHandler(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/v1/data/" {
-		http.Error(w, "key must not be empty", http.StatusBadRequest)
-		return
-	}
-	if strings.HasPrefix(r.URL.Path, "/v1/data/") {
-		http.Error(w, "key must not contain '/'", http.StatusBadRequest)
-		return
+	if unroutedKey, isDataPath := strings.CutPrefix(r.URL.Path, "/v1/data/"); isDataPath {
+		if err := cluster.CheckKey(unroutedKey); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 	}
 	http.NotFound(w, r)
 }
@@ -815,7 +822,7 @@ func (s *HTTPServer) putHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	key := vars["key"]
 	if err := s.clusterNode.ValidateKey(key); err != nil {
-		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+		http.Error(w, err.Error(), keyRefusalStatus(err))
 		return
 	}
 
@@ -871,6 +878,10 @@ func (s *HTTPServer) putHandler(w http.ResponseWriter, r *http.Request) {
 	if err := s.clusterNode.Put(r.Context(), key, body, time.Duration(ttl)*time.Second); err != nil {
 		if errors.Is(err, cluster.ErrValueTooLarge) || errors.Is(err, cluster.ErrKeyTooLong) {
 			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
+		if errors.Is(err, cluster.ErrInvalidKey) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, storage.ErrStoreFull) {

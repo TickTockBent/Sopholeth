@@ -174,8 +174,11 @@ not a snapshot: keys can appear or expire between requests. The node's
 empty listing may arrive as `null`; the client always prints `[]`.
 
 Keys are opaque strings that occupy one URL path segment. They are
-URL-escaped on the wire. A key containing `/` is rejected by the node and
-reported as a usage error.
+URL-escaped on the wire. The node refuses a key that contains `/` or is not
+valid UTF-8 (see the [key rule](api.md#store)), and the client reports that
+as a usage error. The keys `.` and `..` cannot be written or read either:
+they are path dot segments, so the node redirects the request away from the
+data route and the client reports `node returned HTTP 307`.
 
 ### TTL
 
