@@ -224,12 +224,18 @@ the limit. Limits of this size assume:
   stays inside it.
 
 A sender over the limit loses the refused messages: gossip sends are not
-retried. A refused `PUT` is a missed replica, a refused `ACK` can turn a
-`201` into a `202`, and a refused `PING` or `PONG` counts as a failed health
-check. A peer whose health check is refused in three consecutive 30-second
-rounds is evicted, like an unreachable one, and returns only when bootstrap
-or a peer announcement adds it again. Watch `http_peer_rate_limited_requests_total` on the
-receiving node and `gossip_ping_failures_total` on the sender.
+retried. A refused `PUT` is a missed replica and a refused `ACK` can turn a
+`201` into a `202`. A refused `PING` is not a failed health check: the `429`
+shows the peer is serving, so the sender skips that round for the peer,
+neither counting a failure nor clearing earlier ones, and does not evict a
+peer for refusing it (see
+[peer health](architecture.md#peer-health)). A refused `PONG` is different:
+the node that sent the `PING` refused the answer itself and only sees a
+`PING` that went unanswered, which counts as a failed health check, and
+three of those in consecutive 30-second rounds evict the peer until
+bootstrap or a peer announcement adds it again. Watch
+`http_peer_rate_limited_requests_total` on the receiving node and
+`gossip_ping_failures_total` on the sender.
 
 ### Stream limits
 

@@ -54,6 +54,7 @@ func TestSendsReuseOneConnection(t *testing.T) {
 	}{
 		{"accepted", http.StatusOK, `{"success":true}` + "\n", 0, false},
 		{"refused", http.StatusRequestEntityTooLarge, "value too large: limit is 102400 bytes\n", 0, true},
+		{"rate limited", http.StatusTooManyRequests, "Peer rate limit exceeded\n", 0, true},
 		{"accepted, body after headers", http.StatusOK, `{"success":true}` + "\n", 150 * time.Millisecond, false},
 		{"refused, body after headers", http.StatusInternalServerError, "Gossip error\n", 150 * time.Millisecond, true},
 	} {

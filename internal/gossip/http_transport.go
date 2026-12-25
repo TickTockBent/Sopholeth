@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -157,6 +158,14 @@ func drainAndClose(body io.ReadCloser) {
 // before resending a POST that failed on a reused connection.
 const replayableRequestHeader = "Idempotency-Key"
 
+// ErrPeerRateLimited is wrapped by Send when the peer's address answers the
+// gossip endpoint with 429. A node answers that way when one sender exceeds
+// its per-sender peer rate limit, before it reads the message, so the message
+// was not delivered. The answer still shows that something is serving HTTP at
+// the peer's address, which a failed dial or a timeout does not. It does not
+// show which node ID answers there: only a matched PONG does (#213).
+var ErrPeerRateLimited = errors.New("peer rate limited the message")
+
 // HTTPTransport implements gossip communication over HTTP
 type HTTPTransport struct {
 	localNode *Node
@@ -238,7 +247,8 @@ func (t *HTTPTransport) Stop() error {
 	return nil
 }
 
-// Send sends a message to a specific node via HTTP
+// Send sends a message to a specific node via HTTP. Any status but 200 is an
+// error; a 429 wraps ErrPeerRateLimited. Send never retries a refused message.
 func (t *HTTPTransport) Send(ctx context.Context, node *Node, msg *Message) error {
 	simpleMsg := NewSimpleMessage(msg)
 
@@ -283,6 +293,9 @@ func (t *HTTPTransport) Send(ctx context.Context, node *Node, msg *Message) erro
 	}
 	defer drainAndClose(resp.Body)
 
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return fmt.Errorf("message rejected by %s with status: %d: %w", node.ID, resp.StatusCode, ErrPeerRateLimited)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("message rejected by %s with status: %d", node.ID, resp.StatusCode)
 	}
