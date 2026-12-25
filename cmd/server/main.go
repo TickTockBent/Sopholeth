@@ -967,7 +967,10 @@ func (c clusterPeerer) GetPeers() []*gossip.Node { return c.cn.Topology() }
 //
 // All routing decisions are driven by treeManager.HandleHello — if the
 // substrate is at capacity or attachments are disabled, the manager sends
-// a goodbye-with-alternatives and closes the connection itself.
+// a goodbye-with-alternatives and closes the connection itself. A hello
+// under a node ID that another connection holds replaces that connection.
+//
+// ws.Handler is cheap to build per request: it shares one upgrader (#178).
 func (s *HTTPServer) wsHandler(w http.ResponseWriter, r *http.Request) {
 	if s.treeManager == nil || !s.treeManager.IsInboundCapable() {
 		// Transient nodes don't accept inbound; refuse with 404 to
@@ -991,9 +994,12 @@ func (s *HTTPServer) wsHandler(w http.ResponseWriter, r *http.Request) {
 func (s *HTTPServer) bindWSConnection(conn *ws.Connection) {
 	// Hello handler: install the gossip dispatch only after a valid hello
 	// arrives. Until then ignore everything (matches the TS reference's
-	// gate at handleUpgrade attachment handler). Only the first hello is
-	// processed; the read loop runs handlers one at a time, so the flag
-	// needs no lock.
+	// gate at handleUpgrade attachment handler). Only the first hello that
+	// decodes is processed, and later ones are ignored (#178): the read
+	// loop runs handlers one at a time, so the flag needs no lock, and
+	// helloReceived is closed once. HandleHello refuses an empty node ID
+	// and closes the connection the same way a hello that does not decode
+	// is closed here, and it ignores a repeated hello on its own account.
 	helloReceived := make(chan struct{})
 	helloSeen := false
 
@@ -1010,8 +1016,9 @@ func (s *HTTPServer) bindWSConnection(conn *ws.Connection) {
 		helloSeen = true
 		close(helloReceived)
 		if !s.treeManager.HandleHello(conn, &h) {
-			// HandleHello already sent goodbye-with-alternatives and is
-			// scheduling close. Bail.
+			// Not a child. HandleHello has either sent a goodbye with
+			// alternatives and scheduled the close (at capacity), or closed
+			// the connection itself (empty node ID, shutting down). Bail.
 			return
 		}
 		// Dispatch the child's topology frames into the cluster handler. A
