@@ -559,8 +559,11 @@ func (p *Protocol) respondWithPeerList(targetID NodeID) {
 	}
 }
 
+// peerPingInterval is the time between rounds of PINGs to every peer.
+const peerPingInterval = 30 * time.Second
+
 func (p *Protocol) startHealthCheck(ctx context.Context) {
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(peerPingInterval)
 	defer ticker.Stop()
 
 	for {

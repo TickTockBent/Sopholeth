@@ -109,6 +109,31 @@ func (wire *SimpleMessage) ToMessage() *Message {
 // defaultGossipTimeout bounds one gossip send when the caller sets none.
 const defaultGossipTimeout = 5 * time.Second
 
+// HTTP/2 connection health check for the default gossip client (CLO-869).
+// net/http resends a POST on a dead pooled connection only over HTTP/1.1
+// (CLO-864). Over HTTP/2, which a node speaks to a peer behind a TLS proxy or
+// CDN, a connection that stops answering without a GOAWAY or a TCP close
+// stays pooled: every send on it runs into the send timeout, until as many
+// sends have failed as the peer allows concurrent streams (250 against a Go
+// server). With the health check, net/http pings a connection that has
+// delivered no frame for gossipHTTP2SendPingTimeout and closes it when the
+// ping is not answered within gossipHTTP2PingTimeout. A healthy idle
+// connection therefore carries one HTTP/2 PING frame every
+// gossipHTTP2SendPingTimeout. That rate is kept low on purpose: the frames
+// cross proxies and CDNs whose limits on HTTP/2 PINGs are not known.
+//
+// A dead connection is closed at most 15 seconds after its last frame. That
+// is under peerPingInterval, so a connection that dies while idle between
+// two rounds of gossip PINGs is replaced before the next round, and no send
+// fails. It is longer than defaultGossipTimeout: a send that is in flight on
+// a connection when it dies, or is written to it in those 15 seconds, times
+// out, and so can the sends after it until the connection is closed. The
+// first send after that dials.
+const (
+	gossipHTTP2SendPingTimeout = 10 * time.Second
+	gossipHTTP2PingTimeout     = 5 * time.Second
+)
+
 // replayableRequestHeader is the header key net/http's Transport checks
 // before resending a POST that failed on a reused connection.
 const replayableRequestHeader = "Idempotency-Key"
@@ -127,13 +152,19 @@ type HTTPTransport struct {
 
 // NewHTTPTransport creates a new HTTP-based transport.
 // If clusterSecret is non-empty, all outgoing messages are HMAC-signed.
-// It sends through a private clone of http.DefaultTransport.
+// It sends through a private clone of http.DefaultTransport, with the HTTP/2
+// connection health check enabled.
 func NewHTTPTransport(localNode *Node, clusterSecret string) *HTTPTransport {
 	verifiedClient, err := endpoint.Client(&http.Client{Timeout: defaultGossipTimeout})
 	if err != nil {
 		// A client without a transport gets a fresh default transport,
 		// which always passes verification.
 		panic(fmt.Sprintf("gossip: default HTTP client failed verification: %v", err))
+	}
+	// The transport is this client's private clone and has sent nothing
+	// yet, so configuring it here races with no request (#285).
+	if privateTransport, ok := verifiedClient.Transport.(*http.Transport); ok {
+		enableHTTP2HealthCheck(privateTransport)
 	}
 	return &HTTPTransport{
 		localNode:     localNode,
@@ -142,12 +173,28 @@ func NewHTTPTransport(localNode *Node, clusterSecret string) *HTTPTransport {
 	}
 }
 
+// enableHTTP2HealthCheck turns on net/http's HTTP/2 connection health check
+// with the gossip timings, keeping any other HTTP/2 setting the transport
+// already has. Call it only before the transport's first request.
+func enableHTTP2HealthCheck(transport *http.Transport) {
+	if transport.HTTP2 == nil {
+		transport.HTTP2 = &http.HTTP2Config{}
+	}
+	transport.HTTP2.SendPingTimeout = gossipHTTP2SendPingTimeout
+	transport.HTTP2.PingTimeout = gossipHTTP2PingTimeout
+}
+
 // SetHTTPClient configures CA roots for an HTTPS deployment. Call it before
 // Start, never while sends are in flight. The client is verified here, once:
 // a client that disables certificate or hostname verification, or uses a
 // custom TLS dialer, is rejected with an error and the transport keeps its
 // previous client. The stored copy refuses redirects, has no cookie jar, and
 // keeps the caller's Timeout (5s when unset). nil keeps the current client.
+//
+// The caller's transport is used as given: the HTTP/2 connection health check
+// that NewHTTPTransport enables on its own transport is not added here,
+// because the caller may already be sending on this transport. A caller that
+// gossips over HTTP/2 sets Transport.HTTP2 itself.
 func (t *HTTPTransport) SetHTTPClient(client *http.Client) error {
 	if client == nil {
 		return nil
