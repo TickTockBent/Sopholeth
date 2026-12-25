@@ -94,8 +94,7 @@ func (s *stallingTransport) peakInFlight() int {
 }
 
 // newStallingProtocol returns a protocol over a stallingTransport with
-// peerCount peers, and a stop function that is safe to call more than once
-// (Protocol.Stop itself is not; #177).
+// peerCount peers, and a stop function that is safe to call more than once.
 func newStallingProtocol(t *testing.T, sendDelay time.Duration, peerCount int) (*Protocol, *stallingTransport, func()) {
 	t.Helper()
 	protocol := NewProtocol(&Node{ID: "local", Address: "localhost", Port: 9090, HTTPPort: 8080, Enclave: "default"}, 3, "")

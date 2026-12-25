@@ -252,6 +252,16 @@
   cluster were never stopped. `main` now waits for the whole shutdown
   sequence before logging "Shutdown complete." and exiting. A second signal
   exits at once. MCP mode already waited.
+- Make `Protocol.Stop` wait for the gossip background work, and safe to call
+  twice (#177). The health-check loop ignored `Stop` and ran until the
+  context given to `Start` ended. Announcing a joined node to each peer ran
+  on goroutines `Stop` did not track, under a context nothing cancelled and
+  with sleeps between three attempts, so a stopped node could go on sending
+  for up to about 18 seconds. A second `Stop` panicked on an already closed
+  channel. `Stop` now cancels the sends in flight, ends the backoff waits,
+  returns only when the health check, topology sync, announcements and send
+  workers have exited, and does nothing on a second call. A join handled
+  after `Stop` announces nothing.
 - `ClusterNode.Stop` now closes the local store as well as stopping gossip,
   which ends the store's cleanup worker and its stream subscriptions.
 - Close and join WebSocket connections on shutdown (#142). `http.Server`
