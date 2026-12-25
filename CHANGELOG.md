@@ -636,6 +636,10 @@
   state migration are provided.
 - Rebrand the active site and dashboard, replace obsolete installation
   examples, and make burn-in targets and output directories configurable.
+- Add an `attached` boolean to `GET /v1/topology` (#143). It is always
+  present and is true only while the node has a WebSocket parent. `parent_id`
+  is unchanged and still appears only with a parent, so a transient between
+  parents no longer changes the shape of the response.
 
 Published artifacts, repository hosting, DNS, and running infrastructure are
 separate launch steps at the time of the rebrand.

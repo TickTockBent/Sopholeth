@@ -666,16 +666,21 @@ func (s *HTTPServer) topologyHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// "attached" is always present so the response keeps one shape while a
+	// transient is between parents: parent_id is omitted then, although the
+	// role is still transient (#143).
 	resp := map[string]interface{}{
-		"node_id": s.nodeID,
-		"enclave": s.clusterNode.Enclave(),
-		"peers":   peerList,
+		"node_id":  s.nodeID,
+		"enclave":  s.clusterNode.Enclave(),
+		"peers":    peerList,
+		"attached": false,
 	}
 	if s.treeManager != nil {
 		resp["role"] = string(s.treeManager.Role())
 		resp["children"] = children
 		if parent := s.treeManager.Parent(); parent != nil {
 			resp["parent_id"] = parent.RemoteNodeID()
+			resp["attached"] = true
 		}
 	}
 
