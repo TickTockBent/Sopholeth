@@ -358,6 +358,26 @@
   live for the whole read is listed. New tests count index keys visited per
   lock hold with an injected clock, and change the store between holds. No
   new setting.
+- Bound the work one new stream subscriber does under the store lock
+  (CLO-873). `Subscribe` builds its snapshot under the write lock, walking
+  entries from the newest write, and expired entries that were not swept yet
+  were skipped without counting, so one new `/v1/stream` connection could
+  hold up every write for a whole backlog of them: about 3 ms behind 100,000
+  expired entries and 13 ms behind 1,000,000. The walk now visits at most
+  8,192 entries (`storage.StreamSnapshotVisits`, twice the snapshot's entry
+  limit), expired, oversized or live, and that hold measured about 0.04 ms
+  at any backlog. The snapshot and the subscription are still taken in one
+  hold, so events follow the snapshot with none lost and none repeated. The
+  cost is in the snapshot: behind more than 8,192 expired, unswept entries it
+  can be short or empty until the sweeper catches up, and `omitted`, which
+  already counted unvisited entries when a snapshot was full, then counts
+  expired entries the walk did not reach as well as live ones. It is an upper
+  bound on the live entries left out, and `docs/api.md` now says so. The
+  event format is unchanged. New tests fix what the walk meets with an
+  injected clock and check the exact entries returned and omitted at the edge
+  of the bound, and that every later event arrives once.
+- Remove `MemoryStore.Range` and its tests. Nothing called it; it walked the
+  whole key index under one hold of the read lock.
 
 ### Replication
 
@@ -777,6 +797,31 @@
   advisory expiration events, including replicated writes. Preview payloads
   are bounded to 4 KiB. Subscriber queues, snapshot sizes, connections, and
   network writes have explicit limits; `NODE_STREAM=off` disables the feed.
+- Make the stream subscriber limit a setting, raise its default from 8 to 32,
+  and cap the streams one client may hold (#218). A node served eight
+  `/v1/stream` connections, fixed, so four visitors with two streams each
+  filled a public root. `NODE_STREAM_SUBSCRIBERS` now sets the number; it
+  must be positive, and `NODE_STREAM=off` remains the way to serve none. The
+  store holds the limit and the HTTP handler reads it from there. The default
+  is sized from two measured costs. Each event is sent to every subscriber
+  under the store's write lock: about 1.4 µs per event at 8 idle subscribers,
+  6.5 µs at 32, 11 µs at 64, 75 µs at 256 and 410 µs at 1024, next to about
+  15 µs for a 4 KiB write with no subscriber (`BenchmarkStreamFanOut`, on a
+  busy 4-core machine). And a stream that has connected and does not read
+  holds its encoded snapshot, up to 3.8 MiB, for five seconds: 121 MiB with
+  32 slots stalled, 242 MiB with 64, against the roots' 384 MiB `GOMEMLIMIT`
+  with a 64 MiB store. An idle stream holds about 46 KiB.
+  One client, counted as for rate limits (one IPv4 address or one IPv6 `/64`,
+  from forwarding headers only behind a trusted proxy), may hold a quarter of
+  the slots and never fewer than 2, so a node reached without a proxy cannot
+  have every slot taken from one address. The share is derived, not a
+  setting. Both refusals are `503` with `Retry-After: 5`; the body says
+  `stream connection limit reached` for a full node and
+  `stream connection limit reached for this client` for a client at its
+  share. The roots' nginx already allows two streams per visitor, which is
+  tighter, so 16 visitors now fill a root instead of 4. The node counts
+  streams only for clients that have one open. No change to the event
+  format.
 - Replace the soph.stream holding page with a live viewer in the existing
   terminal aesthetic: stable slots, overwrite feedback, local TTLs, preview
   filtering, full-value inspection, mobile layout, and fresh-snapshot reconnects.

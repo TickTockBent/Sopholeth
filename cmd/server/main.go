@@ -12,7 +12,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -158,6 +157,12 @@ func main() {
 	if maxConnectionsPerClient <= 0 {
 		log.Fatalf("NODE_MAX_CONNECTIONS_PER_CLIENT must be a positive number of connections, got %d", maxConnectionsPerClient)
 	}
+	// Zero is refused, not read as "no streams": NODE_STREAM=off is the one
+	// way to turn the endpoint off.
+	streamSubscribers := envInt("NODE_STREAM_SUBSCRIBERS", storage.DefaultStreamSubscribers)
+	if streamSubscribers <= 0 {
+		log.Fatalf("NODE_STREAM_SUBSCRIBERS must be a positive number of stream connections, got %d (set NODE_STREAM=off to disable /v1/stream)", streamSubscribers)
+	}
 	maxStorageMB := envInt("NODE_MAX_STORAGE_MB", defaultStorageMB)
 	writeTimeout := envInt("NODE_WRITE_TIMEOUT", 5) // seconds
 	clusterSecret := os.Getenv("NODE_CLUSTER_SECRET")
@@ -231,6 +236,9 @@ func main() {
 	limits.MinTTLSeconds, limits.MaxTTLSeconds = minTTL, maxTTL
 	if err := clusterNode.SetWriteLimits(limits); err != nil {
 		log.Fatalf("Invalid write limits: %v", err)
+	}
+	if err := clusterNode.SetStreamSubscriberLimit(streamSubscribers); err != nil {
+		log.Fatalf("NODE_STREAM_SUBSCRIBERS: %v", err)
 	}
 	clusterNode.SetHTTPOrigin(httpOrigin)
 	if enclave == "" {
@@ -361,6 +369,11 @@ func main() {
 	}
 	logging.Info("  Rate limit: %d/s per client, %d/s per node, %d/s per peer sender (gossip and bootstrap). Trusted proxies: %s", rateLimit, globalRateLimit, peerRateLimit, trustedProxies)
 	logging.Info("  Connections: %d per client, %d per node", maxConnectionsPerClient, maxConnections)
+	if server.streamDisabled {
+		logging.Info("  Stream: disabled")
+	} else {
+		logging.Info("  Stream: %d per client, %d per node", streamSlotsPerClient(streamSubscribers), streamSubscribers)
+	}
 	if pprofEnabled {
 		logging.Info("  pprof: enabled on %s (do not expose in untrusted environments)", pprofAddr)
 	}
@@ -525,7 +538,7 @@ type HTTPServer struct {
 	securityMW     *node.SecurityMiddleware
 	streamDisabled bool
 	streamDone     chan struct{}
-	streamActive   atomic.Int32
+	streamSlots    streamSlots
 	// treeManager owns substrate-transient attachment state. Always non-nil
 	// — the constructor wires one up regardless of inbound capability so
 	// transients can also call Attach when they have a substrate peer.

@@ -118,8 +118,11 @@ type MemoryStore struct {
 	now          func() time.Time
 	sequence     uint64
 	subscribers  map[*Subscription]struct{}
-	closed       bool
-	newest       *Entry
+	// streamSubscriberLimit caps len(subscribers); see
+	// SetStreamSubscriberLimit.
+	streamSubscriberLimit int
+	closed                bool
+	newest                *Entry
 
 	// keyIndex orders live keys lexicographically so paged and prefix scans
 	// cost about the page size instead of a full keyspace sort per request (#220).
@@ -157,6 +160,8 @@ func newMemoryStoreWithoutWorker(maxBytes int64) *MemoryStore {
 		maxBytes:    maxBytes,
 		now:         time.Now,
 		subscribers: make(map[*Subscription]struct{}),
+
+		streamSubscriberLimit: DefaultStreamSubscribers,
 	}
 }
 
@@ -388,25 +393,6 @@ func (m *MemoryStore) Close() {
 			m.dropLocked(sub)
 		}
 	}
-}
-
-// Range iterates over all non-expired keys in lexicographic order.
-// The callback function receives the key and remaining TTL in seconds.
-// If the callback returns false, iteration stops.
-func (m *MemoryStore) Range(fn func(key string, ttl int) bool) {
-	m.mutex.RLock()
-	defer m.mutex.RUnlock()
-
-	now := m.now()
-	m.keyIndex.walkWhile(func(key string) bool {
-		entry, exists := m.data[key]
-		if !exists || !now.Before(entry.ExpiresAt) {
-			return true // Skip expired entries
-		}
-
-		remainingTTL := int(entry.ExpiresAt.Sub(now).Seconds())
-		return fn(key, remainingTTL)
-	})
 }
 
 // ScanPage returns at most limit non-expired keys in lexicographic order,

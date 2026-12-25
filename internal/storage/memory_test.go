@@ -202,46 +202,6 @@ func TestScan(t *testing.T) {
 	}
 }
 
-func TestRange(t *testing.T) {
-	store := newTestStore(0)
-	defer store.Close()
-
-	store.Put("x", []byte("1"), 5*time.Second)
-	store.Put("y", []byte("2"), 5*time.Second)
-
-	visited := map[string]bool{}
-	store.Range(func(key string, ttl int) bool {
-		visited[key] = true
-		if ttl <= 0 || ttl > 5 {
-			t.Errorf("unexpected TTL %d for key %s", ttl, key)
-		}
-		return true
-	})
-
-	if len(visited) != 2 {
-		t.Fatalf("Range visited %d keys, want 2", len(visited))
-	}
-}
-
-func TestRangeEarlyStop(t *testing.T) {
-	store := newTestStore(0)
-	defer store.Close()
-
-	store.Put("a", []byte("1"), 5*time.Second)
-	store.Put("b", []byte("2"), 5*time.Second)
-	store.Put("c", []byte("3"), 5*time.Second)
-
-	count := 0
-	store.Range(func(key string, ttl int) bool {
-		count++
-		return false // stop after first
-	})
-
-	if count != 1 {
-		t.Fatalf("Range visited %d keys after returning false, want 1", count)
-	}
-}
-
 // --- Capacity limit tests ---
 
 func TestCapacityLimitRejectsWrite(t *testing.T) {
