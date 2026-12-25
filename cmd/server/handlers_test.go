@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gorilla/mux"
 
 	"sopholeth/internal/cluster"
 	"sopholeth/internal/node"
@@ -682,6 +686,104 @@ func TestSlashKeyReturns400_PUT(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "key must not contain") {
 		t.Fatalf("expected error message about keys with '/', got: %s", w.Body.String())
+	}
+}
+
+// TestEmptyKeyReturns400 checks that a request with no key at all is told so,
+// rather than being told its key contains a slash (CLO-719).
+func TestEmptyKeyReturns400(t *testing.T) {
+	server, cleanup := newTestServer(t)
+	defer cleanup()
+
+	for _, method := range []string{"GET", "HEAD", "PUT"} {
+		request := httptest.NewRequest(method, "/v1/data/", strings.NewReader("data"))
+		recorder := httptest.NewRecorder()
+		server.Router().ServeHTTP(recorder, request)
+
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("%s /v1/data/: status %d, want 400", method, recorder.Code)
+		}
+		if responseBody := strings.TrimSpace(recorder.Body.String()); responseBody != "key must not be empty" {
+			t.Fatalf("%s /v1/data/: body %q, want %q", method, responseBody, "key must not be empty")
+		}
+	}
+}
+
+// TestCORSVariesOnOrigin checks that a response which echoes the request's
+// Origin says so in Vary, keeps a Vary value an inner handler adds, and that
+// a request without an Origin is still marked as varying (CLO-719).
+func TestCORSVariesOnOrigin(t *testing.T) {
+	innerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := corsMiddleware(innerHandler)
+
+	requestWithOrigin := httptest.NewRequest("GET", "/v1/health", nil)
+	requestWithOrigin.Header.Set("Origin", "https://app.example")
+	recorderWithOrigin := httptest.NewRecorder()
+	handler.ServeHTTP(recorderWithOrigin, requestWithOrigin)
+
+	if allowedOrigin := recorderWithOrigin.Header().Get("Access-Control-Allow-Origin"); allowedOrigin != "https://app.example" {
+		t.Fatalf("Access-Control-Allow-Origin = %q, want the request's Origin", allowedOrigin)
+	}
+	varyValues := recorderWithOrigin.Header().Values("Vary")
+	if !slices.Contains(varyValues, "Origin") || !slices.Contains(varyValues, "Accept-Encoding") {
+		t.Fatalf("Vary = %q, want both Origin and Accept-Encoding", varyValues)
+	}
+
+	requestWithoutOrigin := httptest.NewRequest("GET", "/v1/health", nil)
+	recorderWithoutOrigin := httptest.NewRecorder()
+	handler.ServeHTTP(recorderWithoutOrigin, requestWithoutOrigin)
+
+	if allowedOrigin := recorderWithoutOrigin.Header().Get("Access-Control-Allow-Origin"); allowedOrigin != "" {
+		t.Fatalf("Access-Control-Allow-Origin = %q on a request with no Origin, want none", allowedOrigin)
+	}
+	if !slices.Contains(recorderWithoutOrigin.Header().Values("Vary"), "Origin") {
+		t.Fatalf("Vary = %q on a request with no Origin, want Origin", recorderWithoutOrigin.Header().Values("Vary"))
+	}
+}
+
+// TestCORSAllowedMethodsMatchRouter checks that Access-Control-Allow-Methods
+// names every method some route serves, HEAD included, and no other
+// (CLO-719).
+func TestCORSAllowedMethodsMatchRouter(t *testing.T) {
+	server, cleanup := newTestServer(t)
+	defer cleanup()
+
+	servedMethods := map[string]bool{}
+	walkErr := server.Router().Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+		routeMethods, err := route.GetMethods()
+		if err != nil {
+			return nil // a route with no method matcher
+		}
+		for _, routeMethod := range routeMethods {
+			servedMethods[routeMethod] = true
+		}
+		return nil
+	})
+	if walkErr != nil {
+		t.Fatalf("walking the router: %v", walkErr)
+	}
+
+	preflight := httptest.NewRequest("OPTIONS", "/v1/data/some-key", nil)
+	preflight.Header.Set("Origin", "https://app.example")
+	preflight.Header.Set("Access-Control-Request-Method", "HEAD")
+	recorder := httptest.NewRecorder()
+	server.Router().ServeHTTP(recorder, preflight)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("preflight status %d, want 200", recorder.Code)
+	}
+	allowedMethods := map[string]bool{}
+	for _, allowedMethod := range strings.Split(recorder.Header().Get("Access-Control-Allow-Methods"), ",") {
+		allowedMethods[strings.TrimSpace(allowedMethod)] = true
+	}
+	if !allowedMethods["HEAD"] {
+		t.Fatalf("Access-Control-Allow-Methods = %q, want HEAD in it", recorder.Header().Get("Access-Control-Allow-Methods"))
+	}
+	if !maps.Equal(allowedMethods, servedMethods) {
+		t.Fatalf("Access-Control-Allow-Methods = %v, router serves %v", allowedMethods, servedMethods)
 	}
 }
 

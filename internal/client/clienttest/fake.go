@@ -93,7 +93,11 @@ func (f *FakeNode) handleData(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	f.record(r)
 	key := strings.TrimPrefix(r.URL.Path, "/v1/data/")
-	if key == "" || strings.Contains(key, "/") {
+	if key == "" {
+		http.Error(w, "key must not be empty", http.StatusBadRequest)
+		return
+	}
+	if strings.Contains(key, "/") {
 		http.Error(w, "key must not contain '/'", http.StatusBadRequest)
 		return
 	}

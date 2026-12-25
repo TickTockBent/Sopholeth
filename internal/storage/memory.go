@@ -373,23 +373,6 @@ func (m *MemoryStore) Close() {
 	}
 }
 
-// GetStats returns the entry count and the total value bytes held. The byte
-// figure is payload only; it is not the capacity charge, which also counts
-// key bytes and EntryOverheadBytes per entry.
-func (m *MemoryStore) GetStats() (int, int64) {
-	m.mutex.RLock()
-	defer m.mutex.RUnlock()
-
-	count := len(m.data)
-	var totalSize int64
-
-	for _, entry := range m.data {
-		totalSize += int64(len(entry.Data))
-	}
-
-	return count, totalSize
-}
-
 // Range iterates over all non-expired keys in lexicographic order.
 // The callback function receives the key and remaining TTL in seconds.
 // If the callback returns false, iteration stops.

@@ -65,9 +65,9 @@ type Orchestrator struct {
 	omegaRefreshFailedMu   sync.Mutex
 
 	// cycleMu serializes poll cycles so a slow walk can't overlap with
-	// the next ticker fire and race on rootsConsecutiveMisses. TryLock
-	// would let us count skipped cycles, but Go's sync.Mutex doesn't
-	// expose that — we just record an atomic skip count instead.
+	// the next ticker fire and race on rootsConsecutiveMisses. A cycle
+	// that finds it held (TryLock fails) is skipped, not queued, and
+	// counted in cyclesSkipped.
 	cycleMu       sync.Mutex
 	cyclesSkipped atomic.Uint64
 
