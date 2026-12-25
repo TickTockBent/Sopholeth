@@ -18,10 +18,11 @@ import (
 
 // livenessNode is one gossip node listening on a loopback port.
 type livenessNode struct {
-	protocol *Protocol
-	server   *http.Server
-	listener net.Listener
-	address  string // host:port the server listens on
+	protocol  *Protocol
+	transport *HTTPTransport
+	server    *http.Server
+	listener  net.Listener
+	address   string // host:port the server listens on
 }
 
 // startLivenessNode starts a node with the given ID on listenAddr ("" picks
@@ -41,7 +42,8 @@ func startLivenessNode(t *testing.T, id NodeID, listenAddr, advertised string) *
 		advertised = address
 	}
 	protocol := NewProtocol(nodeAt(t, id, advertised), 3, "")
-	protocol.SetTransport(NewHTTPTransport(protocol.localNode, ""))
+	transport := NewHTTPTransport(protocol.localNode, "")
+	protocol.SetTransport(transport)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/gossip/message", func(w http.ResponseWriter, r *http.Request) {
@@ -63,7 +65,7 @@ func startLivenessNode(t *testing.T, id NodeID, listenAddr, advertised string) *
 	})
 	server := &http.Server{Handler: mux}
 	go server.Serve(listener)
-	node := &livenessNode{protocol: protocol, server: server, listener: listener, address: address}
+	node := &livenessNode{protocol: protocol, transport: transport, server: server, listener: listener, address: address}
 	t.Cleanup(node.stop)
 	return node
 }
@@ -73,6 +75,17 @@ func startLivenessNode(t *testing.T, id NodeID, listenAddr, advertised string) *
 func (node *livenessNode) stop() {
 	node.server.Close()
 	node.listener.Close()
+}
+
+// dropIdleConnections closes the keep-alive connections the node's transport
+// holds to its peers. Call it after stopping a peer the node has already
+// exchanged messages with. The node's HTTP client learns that a pooled
+// connection died only when a background reader gets to run; until then the
+// next POST to that address can be written to the dead connection, and a POST
+// is not retried, so that send fails (CLO-778). A PING lost that way is an
+// ordinary ping failure, which is not what these tests are about.
+func (node *livenessNode) dropIdleConnections() {
+	node.transport.client.CloseIdleConnections()
 }
 
 // nodeAt builds a Node record for id advertising hostPort.
@@ -144,6 +157,10 @@ func TestRestartUnderNewIDRetiresGhost(t *testing.T) {
 	}
 
 	firstC.stop()
+	// A still pools the connection its first PING to C-1 used. Without this,
+	// A's PING to C-2 may be written to it and fail, and the round would not
+	// be the clean round the assertions below are about.
+	nodeA.dropIdleConnections()
 	secondC := startLivenessNode(t, "C-2", firstC.address, "")
 	meet(t, nodeA, secondC)
 	expectPeers(t, nodeA.protocol, "after C rejoined", "C-1", "C-2")
@@ -169,6 +186,7 @@ func TestGhostIsEvictedWhenNewIDIsUnknown(t *testing.T) {
 	firstC := startLivenessNode(t, "C-1", "", "")
 	meet(t, nodeA, firstC)
 
+	// A has sent C-1 nothing yet, so it holds no connection to drop.
 	firstC.stop()
 	startLivenessNode(t, "C-2", firstC.address, "")
 
