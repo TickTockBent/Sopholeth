@@ -775,6 +775,13 @@
   `Welcome payload decode failed` line now names the field and the type it
   should hold. The hello and welcome lines share one function
   (`ws.DescribeDecodeError`). The attach attempt fails as before.
+- Log a WebSocket gossip frame that is dropped because its payload does not
+  decode (CLO-890). A PUT frame whose `data` was not base64, or any gossip
+  frame with a field of the wrong type, was dropped with no log line. The
+  node now logs one warning with the frame type, the sender's node ID, the
+  field that did not decode and the length of the key. The line holds no
+  part of the data, the key or the message ID, and not the decoder's own
+  message. The frame is dropped and the connection kept, as before.
 - Finish the opacity and local-lifetime tests (#183). No node behaviour
   changes beyond the hello log line above.
   - Duplicate, late and delayed copies, under the policy of #152. A second

@@ -605,6 +605,14 @@ func (c *Connection) handleFrame(data []byte) {
 	// frame, not the connection.
 	var wire gossip.SimpleMessage
 	if err := json.Unmarshal(env.Payload, &wire); err != nil {
+		// Say that the frame was dropped: a PUT whose data is not base64
+		// ends here, and no handler outside tests listens for the error
+		// below. The line gives the length of the key if the decoder got as
+		// far as one, never the key's or the data's bytes, and never the
+		// decoder's own text, which can repeat what the peer sent
+		// (DescribeDecodeError).
+		logging.Warn("WebSocket %s frame from %q dropped, payload does not decode: %s (key of %d bytes)",
+			env.Type, c.RemoteNodeID(), DescribeDecodeError(err, "gossip message"), len(wire.Key))
 		c.fireError(fmt.Errorf("decode gossip payload: %w", err))
 		return
 	}
