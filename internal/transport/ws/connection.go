@@ -16,15 +16,29 @@ import (
 )
 
 const (
-	// HeartbeatInterval is the default interval between WS pings while the
-	// heartbeat loop is running. The TS reference uses 30s; matching it keeps
-	// cross-validation simple.
+	// HeartbeatInterval is the default interval between WebSocket pings
+	// while the heartbeat loop is running.
 	HeartbeatInterval = 30 * time.Second
 
-	// MaxMissedPongs is how many consecutive intervals without a pong trigger
-	// termination. With 30s intervals this gives the same ~90s dead-peer
-	// timeout as the rest of the cluster's ping-based eviction.
+	// MaxMissedPongs is how many pings in a row may go unanswered, each for
+	// a full interval, before the heartbeat terminates the connection.
 	MaxMissedPongs = 3
+
+	// SilentPeerTimeout is the teardown bound for a peer that has stopped
+	// answering pings: (MaxMissedPongs + 1) x HeartbeatInterval = 4 x 30s =
+	// 120s. The heartbeat counts ticks, not pongs: every tick adds one to a
+	// counter that a pong resets to zero, and a tick that takes the counter
+	// past MaxMissedPongs terminates. The first tick after the last pong
+	// counts 1 and sends a ping, as do the second and third; the fourth
+	// counts 4, sends nothing and terminates. So a peer that never answers
+	// is dropped SilentPeerTimeout after the heartbeat starts, and one that
+	// goes silent later is dropped SilentPeerTimeout after the last ping it
+	// answered, which is between three and four intervals after it went
+	// silent. Add only scheduling delay: each ping write is bounded by
+	// writeTimeout, which is shorter than the interval, so a blocked write
+	// cannot push a tick back. (Both ends of an attachment run this
+	// heartbeat; see tree.Manager.)
+	SilentPeerTimeout = (MaxMissedPongs + 1) * HeartbeatInterval
 
 	// writeTimeout caps individual frame writes. Concurrent writes are
 	// serialized through writeMu.
@@ -354,14 +368,35 @@ func (c *Connection) writeFrame(frame []byte) error {
 	return c.ws.WriteMessage(websocket.TextMessage, frame)
 }
 
-// StartHeartbeat begins sending WS pings at the configured period. After
-// MaxMissedPongs consecutive intervals without a pong the connection is
-// terminated. Idempotent — repeated calls are no-ops.
+// StartHeartbeat begins sending WebSocket pings every HeartbeatInterval and
+// terminates the connection once the peer has left MaxMissedPongs pings in a
+// row unanswered: SilentPeerTimeout after the last ping it answered.
+// Idempotent: repeated calls are no-ops. See StartHeartbeatEvery.
 func (c *Connection) StartHeartbeat() {
+	c.StartHeartbeatEvery(c.heartbeatPeriod)
+}
+
+// StartHeartbeatEvery is StartHeartbeat with a chosen ping interval, so
+// tests can run the loop in milliseconds; zero or less means
+// HeartbeatInterval. The silent-peer bound scales with it:
+// (MaxMissedPongs + 1) x interval.
+//
+// Only a pong counts as liveness. Data frames from the peer do not reset
+// the counter: a live peer answers pings from the same read loop that would
+// deliver its data, so pongs are the one signal both ends always produce,
+// and an attached child may legitimately send nothing else.
+//
+// The loop runs in a goroutine the connection tracks: it ends when the
+// connection is closed or terminated by either side, and Wait joins it. It
+// does not start on a connection that is already torn down.
+func (c *Connection) StartHeartbeatEvery(interval time.Duration) {
+	if interval <= 0 {
+		interval = HeartbeatInterval
+	}
 	if !c.heartbeatStarted.CompareAndSwap(false, true) {
 		return
 	}
-	c.spawn(c.heartbeatLoop)
+	c.spawn(func() { c.heartbeatLoop(interval) })
 }
 
 // StopHeartbeat halts the heartbeat goroutine. Idempotent.
@@ -380,9 +415,9 @@ func (c *Connection) closeHeartbeat() {
 	}
 }
 
-func (c *Connection) heartbeatLoop() {
+func (c *Connection) heartbeatLoop(interval time.Duration) {
 	c.missedPongs.Store(0)
-	ticker := time.NewTicker(c.heartbeatPeriod)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -392,19 +427,22 @@ func (c *Connection) heartbeatLoop() {
 			if c.closed.Load() {
 				return
 			}
-			// Increment first; an arriving pong resets to zero. Matches TS.
+			// Increment first; an arriving pong resets to zero. The count
+			// therefore runs one ahead of the pings that went unanswered:
+			// it passes MaxMissedPongs on the tick after the
+			// MaxMissedPongs-th unanswered ping (see SilentPeerTimeout).
 			missed := c.missedPongs.Add(1)
 			if missed > MaxMissedPongs {
-				c.remoteMu.RLock()
-				id := c.remoteNodeID
-				c.remoteMu.RUnlock()
-				logging.Warn("WebSocket to %q: %d missed pongs, terminating", id, missed)
+				logging.Warn("WebSocket to %q: %d pings unanswered, terminating", c.RemoteNodeID(), MaxMissedPongs)
 				c.Terminate()
 				return
 			}
 			// WriteControl is documented safe alongside WriteMessage, so we
 			// do not hold writeMu here — that would block heartbeat on slow
-			// large-frame writes.
+			// large-frame writes. The deadline bounds both the wait for
+			// gorilla's own write lock and the write itself. A failed ping
+			// needs no handling of its own: it earns no pong, so the count
+			// above still runs out.
 			if err := c.ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
 				logging.Debug("WebSocket ping failed: %v", err)
 			}

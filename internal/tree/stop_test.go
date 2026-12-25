@@ -238,7 +238,7 @@ func TestStopIsRepeatableAndConcurrent(t *testing.T) {
 
 // TestTransientStopClosesAndJoinsParent checks the transient side: Stop
 // closes the parent connection and returns only after its goroutines
-// (including the heartbeat the reattach path starts) have exited.
+// (including the heartbeat Attach starts) have exited.
 func TestTransientStopClosesAndJoinsParent(t *testing.T) {
 	substrate := NewManager(makeNode("substrate-1"), &fakePeerer{}, Options{Inbound: InboundTrue, MaxChildren: DefaultMaxChildren})
 	defer substrate.Stop()
@@ -258,7 +258,6 @@ func TestTransientStopClosesAndJoinsParent(t *testing.T) {
 	if _, err := transient.Attach(context.Background(), conn); err != nil {
 		t.Fatalf("attach: %v", err)
 	}
-	conn.StartHeartbeat()
 
 	transient.Stop()
 	assertJoined(t, conn, "parent connection")

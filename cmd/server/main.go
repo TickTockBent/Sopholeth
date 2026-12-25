@@ -971,8 +971,10 @@ func (s *HTTPServer) wsHandler(w http.ResponseWriter, r *http.Request) {
 // bindWSConnection sets up the gossip dispatch on a freshly accepted child
 // connection and hands the connection to the tree manager, which owns it from
 // then on: it closes the connection if no hello arrives in time or when the
-// node shuts down, and Stop waits for its goroutines (#142). Called from
-// ws.Handler's onAccept, before the read loop starts.
+// node shuts down, and Stop waits for its goroutines (#142). Once HandleHello
+// accepts the child the manager also runs the ping/pong heartbeat on it, so a
+// child that goes silent is dropped within ws.SilentPeerTimeout (#140).
+// Called from ws.Handler's onAccept, before the read loop starts.
 func (s *HTTPServer) bindWSConnection(conn *ws.Connection) {
 	// Hello handler: install the gossip dispatch only after a valid hello
 	// arrives. Until then ignore everything (matches the TS reference's

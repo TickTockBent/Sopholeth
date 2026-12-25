@@ -110,6 +110,12 @@ type Options struct {
 	// HelloTimeout bounds how long an adopted inbound connection may go
 	// without a hello (AdoptInbound). 0 → HelloTimeout.
 	HelloTimeout time.Duration
+	// HeartbeatInterval is the ping interval of the liveness heartbeat the
+	// manager starts on every attachment it completes, as substrate or as
+	// transient. A peer that stops answering is dropped after
+	// (ws.MaxMissedPongs + 1) intervals. 0 → ws.HeartbeatInterval, which
+	// gives ws.SilentPeerTimeout (120s); tests shorten it.
+	HeartbeatInterval time.Duration
 }
 
 // Manager tracks the substrate/transient tree state for one node.
@@ -127,6 +133,13 @@ type Options struct {
 // arrives in time) and then waits for the connection's own goroutines
 // (ws.Connection.Wait). So once Stop returns, no owned socket is open and no
 // goroutine in the tree or WebSocket path is still running.
+//
+// Connection lifetime (#140): an owned connection never waits on the OS to
+// notice a dead peer. Before a hello it is bounded by the hello timeout;
+// after a rejected hello by redirectCloseDelay; and once attached, on either
+// side, by the ping/pong heartbeat the manager starts when the handshake
+// completes (HandleHello for a child, attach for a parent), which drops a
+// peer that stops answering within ws.SilentPeerTimeout.
 type Manager struct {
 	local  *gossip.Node
 	gossip Peerer
@@ -180,6 +193,9 @@ func NewManager(local *gossip.Node, peers Peerer, opts Options) *Manager {
 	}
 	if opts.HelloTimeout <= 0 {
 		opts.HelloTimeout = HelloTimeout
+	}
+	if opts.HeartbeatInterval <= 0 {
+		opts.HeartbeatInterval = ws.HeartbeatInterval
 	}
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 	m := &Manager{
@@ -280,9 +296,10 @@ func (m *Manager) SetParentDispatch(fn func(*gossip.Message)) {
 
 // HandleHello processes an incoming hello frame on a freshly-accepted child
 // connection. On accept it sends a welcome with the current peer topology and
-// registers a close handler that removes the child from the map. On reject
-// (capacity, attachments disabled) it sends a goodbye-with-alternatives and
-// closes the connection shortly afterward.
+// registers a close handler that removes the child from the map, then starts
+// the liveness heartbeat on the connection. On reject (capacity, attachments
+// disabled) it sends a goodbye-with-alternatives and closes the connection
+// shortly afterward; a rejected connection gets no heartbeat.
 func (m *Manager) HandleHello(conn *ws.Connection, hello *ws.HelloPayload) bool {
 	// Normalize empty enclave to "default" so the BroadcastToChildren
 	// enclave filter cannot be bypassed by a hello that omits the field
@@ -338,6 +355,18 @@ func (m *Manager) HandleHello(conn *ws.Connection, hello *ws.HelloPayload) bool 
 		m.mu.Unlock()
 		logging.Info("Transient %s detached (%d remaining)", nodeID, remaining)
 	})
+
+	// Liveness (#140): from here the substrate pings the child and drops it
+	// once ws.MaxMissedPongs pings in a row go unanswered, so a half-open or
+	// silent child leaves the children map, and gives back its socket and
+	// its place in the HTTP connection cap, within ws.SilentPeerTimeout
+	// instead of whenever the OS gives up on the TCP flow. It starts after
+	// the close handler above, so that teardown always removes the child,
+	// and only on this accept path: a redirected hello is closed after
+	// redirectCloseDelay and a connection that never says hello by the
+	// AdoptInbound watchdog, so neither needs one. The heartbeat goroutine
+	// belongs to the connection and is joined by its Wait.
+	conn.StartHeartbeatEvery(m.opts.HeartbeatInterval)
 
 	logging.Info("Transient %s attached (enclave: %s, children: %d)", hello.NodeID, hello.Enclave, count)
 	return true
@@ -576,6 +605,14 @@ func (m *Manager) attach(ctx context.Context, conn *ws.Connection, timeout time.
 		m.triggerReattach(nil)
 	})
 
+	// Liveness, the transient's half (#140): ping the parent and drop it
+	// once ws.MaxMissedPongs pings in a row go unanswered, which fires the
+	// close handler above and so the reattach loop. Started here rather
+	// than by the callers so that every completed handshake gets one, the
+	// first Attach as well as a reattach, and after the close handler so a
+	// teardown is never missed.
+	conn.StartHeartbeatEvery(m.opts.HeartbeatInterval)
+
 	logging.Info("Attached to substrate %s (depth %d, topology %d nodes)",
 		welcome.YourPosition.ParentID, welcome.YourPosition.Depth, len(welcome.Topology))
 	return welcome, nil
@@ -733,7 +770,6 @@ func (m *Manager) tryAlternatives(alts []ws.AlternativeParent, perAttemptTimeout
 		if cb != nil {
 			cb(conn)
 		}
-		conn.StartHeartbeat()
 		return true
 	}
 	return false

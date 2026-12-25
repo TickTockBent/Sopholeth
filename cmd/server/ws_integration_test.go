@@ -33,7 +33,16 @@ func newSubstrateTestServer(t *testing.T) (*httptest.Server, *cluster.ClusterNod
 // local write alone cannot meet.
 func newSubstrateTestServerWith(t *testing.T, replicationFactor int, writeTimeout time.Duration) (*httptest.Server, *cluster.ClusterNode, *tree.Manager, func()) {
 	t.Helper()
-	server, cn, tm, stopNode := newSubstrateHTTPServer(t, replicationFactor, writeTimeout)
+	return newSubstrateTestServerWithTree(t, replicationFactor, writeTimeout,
+		tree.Options{Inbound: tree.InboundTrue, MaxChildren: tree.DefaultMaxChildren})
+}
+
+// newSubstrateTestServerWithTree is newSubstrateTestServerWith with chosen
+// tree manager options, for tests that shorten the hello timeout or the
+// heartbeat interval or change the child cap.
+func newSubstrateTestServerWithTree(t *testing.T, replicationFactor int, writeTimeout time.Duration, treeOptions tree.Options) (*httptest.Server, *cluster.ClusterNode, *tree.Manager, func()) {
+	t.Helper()
+	server, cn, tm, stopNode := newSubstrateHTTPServerWithTree(t, replicationFactor, writeTimeout, treeOptions)
 
 	outerMux := http.NewServeMux()
 	outerMux.HandleFunc("/v1/ws", server.wsHandler)
@@ -51,6 +60,12 @@ func newSubstrateTestServerWith(t *testing.T, replicationFactor int, writeTimeou
 // for tests that serve it their own way.
 func newSubstrateHTTPServer(t *testing.T, replicationFactor int, writeTimeout time.Duration) (*HTTPServer, *cluster.ClusterNode, *tree.Manager, func()) {
 	t.Helper()
+	return newSubstrateHTTPServerWithTree(t, replicationFactor, writeTimeout,
+		tree.Options{Inbound: tree.InboundTrue, MaxChildren: tree.DefaultMaxChildren})
+}
+
+func newSubstrateHTTPServerWithTree(t *testing.T, replicationFactor int, writeTimeout time.Duration, treeOptions tree.Options) (*HTTPServer, *cluster.ClusterNode, *tree.Manager, func()) {
+	t.Helper()
 	cn := cluster.NewClusterNode(
 		"substrate-1", "127.0.0.1", 0, 0,
 		replicationFactor, 0, writeTimeout, "", "default",
@@ -62,7 +77,7 @@ func newSubstrateHTTPServer(t *testing.T, replicationFactor int, writeTimeout ti
 	tm := tree.NewManager(
 		&gossip.Node{ID: "substrate-1", Address: "127.0.0.1", Port: 0, HTTPPort: 0, Enclave: "default"},
 		clusterPeerer{cn: cn},
-		tree.Options{Inbound: tree.InboundTrue, MaxChildren: tree.DefaultMaxChildren},
+		treeOptions,
 	)
 	cn.SetChildBroadcaster(tm)
 
