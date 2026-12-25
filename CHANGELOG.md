@@ -133,6 +133,12 @@
   walk may or may not appear. A listing with no keys is now always `[]`; an
   empty store used to give `null`. The unpaged `Scan` is removed from the
   store and the cluster node.
+- Test the `store` tool's `pending` result over JSON-RPC (#131). The suite
+  called `tools/call` only on a single node, where every write is confirmed.
+  A test now stores through a node whose one peer never acknowledges and
+  whose write timeout is 200ms, and checks that the result says `pending`,
+  has the same fields as a confirmed one, and that `retrieve` returns the
+  value. Tests only.
 
 ### Node lifecycle
 
