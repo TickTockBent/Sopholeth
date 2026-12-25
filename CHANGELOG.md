@@ -328,6 +328,15 @@
   setting and the limit, before it contacts any peer, in standalone and
   `--mcp` mode alike. The limits are the ones peers apply
   (`gossip.MaxNodeIDBytes`, `gossip.MaxEnclaveBytes`).
+- Close the parent connection a new one replaces (CLO-890).
+  `tree.Manager.Attach` on a manager that already had a parent made the new
+  connection the parent and left the old one open: its substrate kept the
+  transient as a child and kept sending it writes until the manager stopped.
+  The replaced connection is now closed with `1000`, as a substrate closes
+  the connection a new hello under the same node ID replaces, and no
+  reattach starts. The node itself attaches only through the reattach loop,
+  which runs when there is no parent, so this was reached through `Attach`
+  directly. Reconnect and backoff behaviour is unchanged.
 - Generate node IDs and keys from random bytes only (CLO-395). A node started
   without `NODE_ID` took `node-<nanosecond clock>`, so two nodes started in
   the same clock tick shared an ID; it now takes `node-` and 16 random hex

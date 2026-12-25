@@ -560,6 +560,11 @@ func (m *Manager) superviseParent(conn *ws.Connection) {
 // left for the caller to close. A connection that has already closed is
 // never made the parent.
 //
+// A transient has one parent: if the manager already has a parent connection
+// when the handshake completes, conn replaces it and the replaced connection
+// is closed, as a substrate closes the connection a new hello under the same
+// node ID replaces. A handshake that fails leaves the existing parent alone.
+//
 // Once Attach has returned successfully, a goodbye from the parent or the
 // loss of the connection starts the reattach loop.
 func (m *Manager) Attach(ctx context.Context, conn *ws.Connection) (*ws.WelcomePayload, error) {
@@ -752,10 +757,24 @@ func (m *Manager) attach(ctx context.Context, conn *ws.Connection, timeout time.
 		return abandon(errors.New("substrate connection closed right after welcome"))
 	}
 	activated = true
+	replacedParent := m.parent
 	m.parent = conn
 	m.role = RoleTransient
 	m.lastKnownAlts = buildAltsFromTopology(welcome.Topology, string(m.local.ID), m.local.Enclave)
 	m.mu.Unlock()
+	if replacedParent != nil && replacedParent != conn {
+		// A transient has one parent. The connection this one replaces is
+		// closed, so its substrate drops the child and stops sending it
+		// writes; left open it stayed attached, unreferenced, until Stop.
+		// Its close handler sees that it is no longer the parent and starts
+		// no reattach. In its own goroutine, as for a replaced child: Close
+		// can wait out a write timeout on a dead socket. The supervisor the
+		// connection got when it became the parent joins its goroutines.
+		closeReplacedParent := func() { replacedParent.Close(1000, "replaced") }
+		if !m.goTracked(closeReplacedParent) {
+			closeReplacedParent()
+		}
+	}
 	m.superviseParent(conn)
 	conn.SetRemote(welcome.YourPosition.ParentID, m.local.Enclave)
 
