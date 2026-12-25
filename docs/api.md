@@ -206,3 +206,27 @@ minimum, and a nonnumeric argument returns a tool error.
 
 The store response's expiry is an estimate produced after the write completes.
 Use retrieve or exists for metadata from the actual stored entry.
+
+### MCP protocol
+
+The server speaks MCP over stdio only: one JSON-RPC message per line on
+stdin and stdout, logs on stderr. It offers the `tools` capability and
+nothing else.
+
+It implements MCP revisions `2024-11-05`, `2025-03-26`, `2025-06-18` and
+`2025-11-25`. `initialize` answers with the requested `protocolVersion` when
+it is one of these, and otherwise with `2025-11-25`, including when the field
+is absent. A `protocolVersion` that is not a string returns invalid params
+(`-32602`) with the supported list in the error data. JSON-RPC batches, which
+only `2025-03-26` uses, are accepted.
+
+Revision `2026-07-28` is not implemented. It drops the `initialize` handshake
+and requires `server/discover`, which this server answers with method not
+found (`-32601`); clients of that revision then fall back to `initialize`.
+
+| Condition | Response |
+| --- | --- |
+| Unknown RPC method | JSON-RPC error `-32601` |
+| `tools/call` with an unknown or empty tool name | JSON-RPC error `-32602` |
+| A tool ran and failed, including bad arguments | Result with `isError: true` |
+| Line is not valid JSON | JSON-RPC error `-32700` with a null `id` |

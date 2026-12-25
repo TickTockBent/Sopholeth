@@ -342,13 +342,216 @@ func TestStoreClampsTTL(t *testing.T) {
 	}
 }
 
+// rpcErrorOf returns the JSON-RPC error object of a response, failing the
+// test when the response carries a result instead.
+func rpcErrorOf(t *testing.T, resp map[string]any) map[string]any {
+	t.Helper()
+	rpcErr, ok := resp["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected JSON-RPC error, got %+v", resp)
+	}
+	if _, hasResult := resp["result"]; hasResult {
+		t.Fatalf("response carries both result and error: %+v", resp)
+	}
+	return rpcErr
+}
+
+// Unknown and empty tool names are protocol errors with the invalid-params
+// code (#129). Method not found stays reserved for unknown RPC methods, and
+// isError results for failures of a tool that ran.
 func TestUnknownTool(t *testing.T) {
 	s := openStream(t)
 	defer s.close()
 
-	resp := s.call("tools/call", `{"name":"not_a_tool","arguments":{}}`)
-	if resp["error"] == nil {
-		t.Fatalf("expected JSON-RPC error, got %+v", resp)
+	for _, testCase := range []struct {
+		name        string
+		params      string
+		wantMessage string
+	}{
+		{"unknown name", `{"name":"not_a_tool","arguments":{}}`, `unknown tool: "not_a_tool"`},
+		{"empty name", `{"name":"","arguments":{}}`, "tool name is required"},
+		{"missing name", `{"arguments":{}}`, "tool name is required"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			rpcErr := rpcErrorOf(t, s.call("tools/call", testCase.params))
+			if rpcErr["code"] != float64(codeInvalidParams) {
+				t.Errorf("code = %v, want %d", rpcErr["code"], codeInvalidParams)
+			}
+			if rpcErr["message"] != testCase.wantMessage {
+				t.Errorf("message = %q, want %q", rpcErr["message"], testCase.wantMessage)
+			}
+		})
+	}
+}
+
+func TestUnknownMethodIsMethodNotFound(t *testing.T) {
+	s := openStream(t)
+	defer s.close()
+
+	// server/discover is the probe a 2026-07-28 client sends to a stdio
+	// server. Any unrecognized error tells it to fall back to initialize.
+	for _, method := range []string{"no/such/method", "server/discover"} {
+		rpcErr := rpcErrorOf(t, s.call(method, `{}`))
+		if rpcErr["code"] != float64(codeMethodNotFound) {
+			t.Errorf("%s: code = %v, want %d", method, rpcErr["code"], codeMethodNotFound)
+		}
+	}
+}
+
+func TestToolExecutionFailureIsErrorResult(t *testing.T) {
+	s := openStream(t)
+	defer s.close()
+
+	resp := s.call("tools/call", `{"name":"retrieve","arguments":{}}`)
+	result, ok := resp["result"].(map[string]any)
+	if !ok || result["isError"] != true {
+		t.Fatalf("expected isError result, got %+v", resp)
+	}
+}
+
+// The server answers with the requested protocol version only when it
+// implements it, and otherwise with the latest it implements (#132).
+func TestInitializeNegotiatesProtocolVersion(t *testing.T) {
+	s := openStream(t)
+	defer s.close()
+
+	const latestVersion = "2025-11-25"
+	for _, testCase := range []struct {
+		name        string
+		params      string
+		wantVersion string
+	}{
+		{"supported 2024-11-05", `{"protocolVersion":"2024-11-05"}`, "2024-11-05"},
+		{"supported 2025-03-26", `{"protocolVersion":"2025-03-26"}`, "2025-03-26"},
+		{"supported 2025-06-18", `{"protocolVersion":"2025-06-18"}`, "2025-06-18"},
+		{"supported 2025-11-25", `{"protocolVersion":"2025-11-25"}`, "2025-11-25"},
+		{"newer revision without a handshake", `{"protocolVersion":"2026-07-28"}`, latestVersion},
+		{"future date", `{"protocolVersion":"2099-01-01"}`, latestVersion},
+		{"older than any supported", `{"protocolVersion":"2024-10-07"}`, latestVersion},
+		{"not a date", `{"protocolVersion":"1.0.0"}`, latestVersion},
+		{"empty string", `{"protocolVersion":""}`, latestVersion},
+		{"absent field", `{"capabilities":{}}`, latestVersion},
+		{"null field", `{"protocolVersion":null}`, latestVersion},
+		{"absent params", ``, latestVersion},
+		{"null params", `null`, latestVersion},
+		// The example requests printed on the 2024-11-05 and 2025-11-25
+		// lifecycle pages of modelcontextprotocol.io. The initialize
+		// payloads of Claude Code, Cursor and other real clients were not
+		// established: Claude Code's documentation does not publish its
+		// payload and no client was run against this server.
+		{"2024-11-05 specification example",
+			`{"protocolVersion":"2024-11-05","capabilities":{"roots":{"listChanged":true},"sampling":{}},"clientInfo":{"name":"ExampleClient","version":"1.0.0"}}`,
+			"2024-11-05"},
+		{"2025-11-25 specification example",
+			`{"protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":true},"sampling":{},"elicitation":{"form":{},"url":{}},"tasks":{"requests":{"elicitation":{"create":{}},"sampling":{"createMessage":{}}}}},"clientInfo":{"name":"ExampleClient","title":"Example Client Display Name","version":"1.0.0","description":"An example MCP client application","icons":[{"src":"https://example.com/icon.png","mimeType":"image/png","sizes":["48x48"]}],"websiteUrl":"https://example.com"}}`,
+			"2025-11-25"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			resp := s.call("initialize", testCase.params)
+			result, ok := resp["result"].(map[string]any)
+			if !ok {
+				t.Fatalf("no result: %+v", resp)
+			}
+			if got := result["protocolVersion"]; got != testCase.wantVersion {
+				t.Errorf("protocolVersion = %v, want %s", got, testCase.wantVersion)
+			}
+		})
+	}
+}
+
+func TestInitializeRejectsMalformedProtocolVersion(t *testing.T) {
+	s := openStream(t)
+	defer s.close()
+
+	for _, testCase := range []struct {
+		name   string
+		params string
+	}{
+		{"number", `{"protocolVersion":20251125}`},
+		{"boolean", `{"protocolVersion":true}`},
+		{"object", `{"protocolVersion":{"date":"2025-11-25"}}`},
+		{"array", `{"protocolVersion":["2025-11-25"]}`},
+		{"params is an array", `["2025-11-25"]`},
+		{"params is a string", `"2025-11-25"`},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			rpcErr := rpcErrorOf(t, s.call("initialize", testCase.params))
+			if rpcErr["code"] != float64(codeInvalidParams) {
+				t.Errorf("code = %v, want %d", rpcErr["code"], codeInvalidParams)
+			}
+			errorData, _ := rpcErr["data"].(map[string]any)
+			supported, _ := errorData["supported"].([]any)
+			if len(supported) != len(supportedProtocolVersions) || supported[0] != supportedProtocolVersions[0] {
+				t.Errorf("error data supported = %v, want %v", errorData["supported"], supportedProtocolVersions)
+			}
+		})
+	}
+}
+
+// writeLineReadLine sends one raw line and returns the next output line.
+func (s *stream) writeLineReadLine(line string) []byte {
+	s.t.Helper()
+	if _, err := io.WriteString(s.inW, line+"\n"); err != nil {
+		s.t.Fatalf("write: %v", err)
+	}
+	outputLine, err := s.br.ReadBytes('\n')
+	if err != nil {
+		s.t.Fatalf("read: %v", err)
+	}
+	return outputLine
+}
+
+// MCP 2025-03-26 requires servers to receive JSON-RPC batches.
+func TestBatchRequests(t *testing.T) {
+	s := openStream(t)
+	defer s.close()
+
+	outputLine := s.writeLineReadLine(`[` +
+		`{"jsonrpc":"2.0","id":"first","method":"ping"},` +
+		`{"jsonrpc":"2.0","method":"notifications/initialized"},` +
+		`{"jsonrpc":"2.0","id":2,"method":"no/such/method"},` +
+		`17]`)
+	var batchResponses []map[string]any
+	if err := json.Unmarshal(outputLine, &batchResponses); err != nil {
+		t.Fatalf("batch reply is not an array: %s", outputLine)
+	}
+	if len(batchResponses) != 3 {
+		t.Fatalf("got %d responses, want 3 (the notification gets none): %s", len(batchResponses), outputLine)
+	}
+	if batchResponses[0]["id"] != "first" || batchResponses[0]["result"] == nil {
+		t.Errorf("first response = %+v", batchResponses[0])
+	}
+	if rpcErrorOf(t, batchResponses[1])["code"] != float64(codeMethodNotFound) || batchResponses[1]["id"] != float64(2) {
+		t.Errorf("second response = %+v", batchResponses[1])
+	}
+	if rpcErrorOf(t, batchResponses[2])["code"] != float64(codeParseError) || batchResponses[2]["id"] != nil {
+		t.Errorf("third response = %+v", batchResponses[2])
+	}
+
+	// A batch of notifications gets no reply, so the next line out answers
+	// the ping that follows it.
+	if _, err := io.WriteString(s.inW, `[{"jsonrpc":"2.0","method":"notifications/initialized"}]`+"\n"); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	outputLine = s.writeLineReadLine(`{"jsonrpc":"2.0","id":"after","method":"ping"}`)
+	if !bytes.Contains(outputLine, []byte(`"id":"after"`)) {
+		t.Errorf("expected only the ping reply, got %s", outputLine)
+	}
+
+	for _, malformedBatch := range []struct {
+		line     string
+		wantCode int
+	}{
+		{`[]`, codeInvalidRequest},
+		{`[{"jsonrpc":"2.0","id":1,"method":"ping"}`, codeParseError},
+	} {
+		var response map[string]any
+		if err := json.Unmarshal(s.writeLineReadLine(malformedBatch.line), &response); err != nil {
+			t.Fatalf("%s: reply is not one object: %v", malformedBatch.line, err)
+		}
+		if rpcErrorOf(t, response)["code"] != float64(malformedBatch.wantCode) {
+			t.Errorf("%s: response = %+v, want code %d", malformedBatch.line, response, malformedBatch.wantCode)
+		}
 	}
 }
 

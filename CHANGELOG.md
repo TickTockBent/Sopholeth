@@ -67,6 +67,19 @@
   `devel`. The Docker image takes it from a `VERSION` build argument, which the
   publish workflow sets to the release tag or the commit. `soph version`
   printed "development build" and now prints the same value.
+- Negotiate only the MCP revisions the server implements (#132). `initialize`
+  echoed back any `protocolVersion` the client sent. It now answers with the
+  requested version for `2024-11-05`, `2025-03-26`, `2025-06-18` and
+  `2025-11-25`, and with `2025-11-25` for anything else, including an absent
+  version. A version that is not a string returns `-32602` with the supported
+  list. To make `2025-03-26` true the server now accepts JSON-RPC batches,
+  the one requirement of that revision it lacked. `2026-07-28` is not
+  implemented: it has no handshake and needs `server/discover`. See
+  [MCP protocol](docs/api.md#mcp-protocol).
+- Return invalid params (`-32602`) for an unknown or empty tool name in
+  `tools/call` (#129). It returned method not found (`-32601`), which is for
+  unknown RPC methods, and an empty name gave the message "unknown tool: ".
+  Failures of a tool that ran still come back as `isError: true` results.
 
 ### Node lifecycle
 
