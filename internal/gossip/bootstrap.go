@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -15,6 +16,12 @@ import (
 // bootstrapTimeout bounds one bootstrap request regardless of the caller's
 // client timeout.
 const bootstrapTimeout = 5 * time.Second
+
+// maxBootstrapResponseBytes is the most a joining node reads of one seed's
+// bootstrap response, the same 10 MiB ceiling the node puts on a request
+// body. It holds tens of thousands of peer records; a longer response is an
+// error and none of it is used.
+const maxBootstrapResponseBytes = 10 * 1024 * 1024
 
 // newBootstrapClient verifies client with endpoint.Client and applies the
 // bootstrap timeout. Call it at configuration time only (see #285).
@@ -148,15 +155,21 @@ func (p *Protocol) sendBootstrapRequest(ctx context.Context, seedAddr string, re
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("bootstrap rejected with status: %d", resp.StatusCode)
 	}
 
+	// One byte past the limit tells a response at the limit from one over it.
+	boundedBody := &io.LimitedReader{R: resp.Body, N: maxBootstrapResponseBytes + 1}
 	var bootstrapResp BootstrapResponse
-	if err := json.NewDecoder(resp.Body).Decode(&bootstrapResp); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
+	decodeErr := json.NewDecoder(boundedBody).Decode(&bootstrapResp)
+	if boundedBody.N == 0 {
+		return nil, fmt.Errorf("bootstrap response exceeds %d bytes", maxBootstrapResponseBytes)
+	}
+	if decodeErr != nil {
+		return nil, fmt.Errorf("failed to decode response: %w", decodeErr)
 	}
 
 	if !bootstrapResp.Success {
@@ -199,7 +212,7 @@ func (p *Protocol) HandleBootstrap(req *BootstrapRequest) *BootstrapResponse {
 
 	// Notify all existing peers about the new node
 	// This ensures all nodes know about each other
-	go p.notifyPeersAboutNewNode(newNode)
+	p.spawn(func() { p.notifyPeersAboutNewNode(newNode) })
 
 	// Include self in the peers list — it's how the joiner learns about
 	// this seed. The caller's bootstrap loop dedupes peers by NodeID across
@@ -229,28 +242,39 @@ func (p *Protocol) notifyPeersAboutNewNode(newNode *Node) {
 			}
 
 			// Retry SYNC messages with exponential backoff
-			go p.sendSyncWithRetry(peer, msg, newNode.ID, 3)
+			p.spawn(func() { p.sendSyncWithRetry(peer, msg, newNode.ID, 3) })
 		}
 	}
 }
 
-// sendSyncWithRetry attempts to send a SYNC message with exponential backoff retry
+// sendSyncWithRetry attempts to send a SYNC message with exponential backoff
+// retry. It gives up as soon as the protocol stops: the send in flight is
+// cancelled and a backoff wait ends early.
 func (p *Protocol) sendSyncWithRetry(peer *Node, msg *Message, newNodeID NodeID, maxRetries int) {
 	for attempt := 0; attempt < maxRetries; attempt++ {
-		if err := p.Send(context.Background(), peer, msg); err != nil {
-			if attempt == maxRetries-1 {
-				logging.Error("[%s] Failed to notify %s about new node %s after %d attempts: %v",
-					p.localNode.ID, peer.ID, newNodeID, maxRetries, err)
-			} else {
-				// Exponential backoff: 1s, 2s, 4s
-				delay := time.Duration(1<<attempt) * time.Second
-				logging.Warn("[%s] Failed to notify %s about new node %s (attempt %d/%d), retrying in %v: %v",
-					p.localNode.ID, peer.ID, newNodeID, attempt+1, maxRetries, delay, err)
-				time.Sleep(delay)
-			}
-		} else {
+		err := p.Send(p.stopContext, peer, msg)
+		if err == nil {
 			logging.Debug("[%s] Notified %s about new node %s (attempt %d)",
 				p.localNode.ID, peer.ID, newNodeID, attempt+1)
+			return
+		}
+		if p.stopContext.Err() != nil {
+			return
+		}
+		if attempt == maxRetries-1 {
+			logging.Error("[%s] Failed to notify %s about new node %s after %d attempts: %v",
+				p.localNode.ID, peer.ID, newNodeID, maxRetries, err)
+			return
+		}
+		// Exponential backoff: 1s, 2s, 4s
+		delay := time.Duration(1<<attempt) * time.Second
+		logging.Warn("[%s] Failed to notify %s about new node %s (attempt %d/%d), retrying in %v: %v",
+			p.localNode.ID, peer.ID, newNodeID, attempt+1, maxRetries, delay, err)
+		backoff := time.NewTimer(delay)
+		select {
+		case <-backoff.C:
+		case <-p.stopContext.Done():
+			backoff.Stop()
 			return
 		}
 	}

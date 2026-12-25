@@ -103,7 +103,6 @@ type WriteOperation struct {
 	// Complete is closed once, by markComplete, when quorum is reached.
 	Complete   chan bool
 	signalOnce sync.Once
-	Error      error
 }
 
 // markComplete signals the write as quorum-reached at most once.
@@ -400,10 +399,7 @@ func (cn *ClusterNode) Put(ctx context.Context, key string, data []byte, ttl tim
 	select {
 	case <-writeOp.Complete:
 		// countAckLocked removed the write when it counted the last ACK.
-		cn.writesMutex.RLock()
-		err := writeOp.Error
-		cn.writesMutex.RUnlock()
-		return err
+		return nil
 	case <-time.After(cn.writeTimeout):
 		if cn.removePendingWrite(msg.MessageID, writeOp) {
 			return nil // the last ACK was counted as the timeout fired
@@ -441,7 +437,12 @@ func (cn *ClusterNode) GetWithMetadata(key string) ([]byte, time.Time, time.Dura
 	return cn.store.GetWithMetadata(key)
 }
 
+// HandleGossipMessage is the one entry for a message from a peer: the HTTP
+// gossip handler and both directions of a WebSocket attachment call it.
 func (cn *ClusterNode) HandleGossipMessage(msg *gossip.Message) error {
+	if err := cn.validateInboundMessage(msg); err != nil {
+		return err
+	}
 	// Route protocol messages to the protocol handler
 	switch msg.Type {
 	case gossip.MessageTypePing, gossip.MessageTypePong, gossip.MessageTypeSync, gossip.MessageTypeSyncRequest:

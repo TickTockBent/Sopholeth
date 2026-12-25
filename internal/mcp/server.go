@@ -404,8 +404,11 @@ func (s *Server) handle(ctx context.Context, method string, params json.RawMessa
 	case "initialize":
 		return s.handleInitialize(params)
 	case "notifications/initialized":
-		// No-op; client tells server it's ready.
-		return nil, nil
+		// No-op; client tells server it's ready. Sent as a notification it
+		// gets no reply. Sent with an id it is a request, and a request is
+		// owed a response with a result or an error, so it gets an empty
+		// result like ping (#177).
+		return map[string]any{}, nil
 	case "ping":
 		return map[string]any{}, nil
 	case "tools/list":
@@ -645,6 +648,10 @@ func (s *Server) toolStore(ctx context.Context, args map[string]interface{}) (an
 	// confirmation before the timeout or before ctx ended. Delivery to other
 	// peers is not guaranteed. Put bounds its own wait by NODE_WRITE_TIMEOUT,
 	// so no fixed deadline is added here (#170).
+	// The entry's lifetime starts when the node stores it, at the start of
+	// Put, not when Put returns: on the pending path Put returns a whole
+	// write timeout later (#177).
+	writeStartedAt := time.Now()
 	quorumStatus := "confirmed"
 	if err := s.cluster.Put(ctx, key, []byte(data), time.Duration(ttl)*time.Second); err != nil {
 		if errors.Is(err, cluster.ErrQuorumTimeout) {
@@ -659,7 +666,7 @@ func (s *Server) toolStore(ctx context.Context, args map[string]interface{}) (an
 	return map[string]any{
 		"key":           key,
 		"ttl_seconds":   ttl,
-		"expires_at":    time.Now().Add(time.Duration(ttl) * time.Second).UTC().Format(time.RFC3339),
+		"expires_at":    writeStartedAt.Add(time.Duration(ttl) * time.Second).UTC().Format(time.RFC3339),
 		"quorum_status": quorumStatus,
 	}, nil
 }

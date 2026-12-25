@@ -88,9 +88,18 @@ local store, because the timeout expired or the client left, is reported as
 `202` / `pending`.
 
 These size caps are node settings, not protocol constants. Keep a network's
-limits aligned so peers can accept each other's writes. When raising them,
-also raise the ingress body limits: gossip carries base64 values and needs
-about 1.4 times the value limit plus room for keys and JSON metadata.
+limits aligned so peers can accept each other's writes.
+
+The body limit on `/v1/gossip/message` follows these caps, with no setting of
+its own: four thirds of the value limit (values travel as base64), six times
+the key limit for a JSON-escaped key, six times the key limit plus 64 bytes
+for a JSON-escaped message ID, and 8 KiB for everything else in the message.
+That is 157,400 bytes with the defaults. A longer body is answered `413`
+without being parsed and counted in `http_oversized_requests_total`.
+`/v1/bootstrap` bodies are limited to 8 KiB the same way. When raising the
+caps, also raise the body limit of any proxy in front of the node to at least
+the gossip figure.
+
 The node also retains a 10 MiB envelope ceiling on HTTP request bodies and on
 inbound WebSocket messages (#154); raising value caps into that range needs
 additional transport work (#214).
@@ -111,8 +120,9 @@ Capacity is not total process memory. Stream subscribers, connections, request
 buffers, and the Go runtime need memory on top of it, so keep the container
 limit well above the capacity setting and plan from measured workloads. All
 stored writes share key/value caps and TTL clamping, including HTTP and
-WebSocket gossip. Broader peer-message validation and resource accounting
-remain tracked in #177/#178.
+WebSocket gossip. Peer messages are also bounded in their identifiers and
+peer records; see the [API reference](api.md#node-endpoints). The number of
+peer records a node keeps is not bounded.
 
 ## Operations
 
@@ -124,7 +134,7 @@ remain tracked in #177/#178.
 | `NODE_MAX_CONNECTIONS` | `1024` | Open connections on the HTTP port, across all clients. Must be positive. |
 | `NODE_MAX_CONNECTIONS_PER_CLIENT` | `256` | Open connections on the HTTP port from one client. Must be positive. |
 | `NODE_TRUST_PROXY` | `false` | Proxies whose forwarding headers are believed: `false`, `true` (loopback and private ranges), or a list of addresses and CIDR prefixes. |
-| `NODE_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`. |
+| `NODE_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`, in any letter case. Any other value keeps the default and logs a warning naming it. |
 | `NODE_STREAM` | Enabled | Set to `off` to disable `/v1/stream`. See [stream limits](api.md#live-stream). |
 | `NODE_STREAM_SUBSCRIBERS` | `32` | `/v1/stream` connections the node serves at once. Must be positive; use `NODE_STREAM=off` to serve none. One client may hold a quarter of them, and never fewer than 2. See [stream limits](#stream-limits). |
 | `NODE_STATE_DIR` | `$HOME/.sopholeth/state` | Persistent service-owned state; HTTPS trust lives in its `discovery/` subdirectory. |

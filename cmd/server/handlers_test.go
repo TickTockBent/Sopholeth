@@ -342,6 +342,37 @@ func TestKeysEmpty(t *testing.T) {
 	}
 }
 
+// TestKeysEmptyIsAnEmptyArray pins the documented shape of an empty listing:
+// {"keys":[]}, never {"keys":null} (#177). TestKeysEmpty decodes into a
+// slice, which reads both the same way. It covers the unbounded and the
+// paged path, an empty store and a prefix nothing matches.
+func TestKeysEmptyIsAnEmptyArray(t *testing.T) {
+	server, cleanup := newTestServer(t)
+	defer cleanup()
+	router := server.Router()
+
+	listings := []string{"/v1/keys", "/v1/keys?limit=10", "/v1/keys?prefix=none:", "/v1/keys?prefix=none:&limit=10"}
+	checkListings := func(storeState string) {
+		t.Helper()
+		for _, listingPath := range listings {
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest("GET", listingPath, nil))
+			if body := strings.TrimSpace(response.Body.String()); response.Code != http.StatusOK || body != `{"keys":[]}` {
+				t.Errorf("%s, GET %s: status %d, body %s; want 200 and {\"keys\":[]}", storeState, listingPath, response.Code, body)
+			}
+		}
+	}
+	checkListings("empty store")
+
+	listings = listings[2:] // the prefix that matches nothing
+	put := httptest.NewRecorder()
+	router.ServeHTTP(put, httptest.NewRequest("PUT", "/v1/data/other:key", strings.NewReader("value")))
+	if put.Code != http.StatusCreated {
+		t.Fatalf("PUT: status %d", put.Code)
+	}
+	checkListings("store with one other key")
+}
+
 func TestKeysPrefixFilter(t *testing.T) {
 	server, cleanup := newTestServer(t)
 	defer cleanup()

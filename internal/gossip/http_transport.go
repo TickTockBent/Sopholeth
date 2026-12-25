@@ -5,8 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
-	"sync"
 	"time"
 
 	"sopholeth/internal/endpoint"
@@ -134,20 +134,37 @@ const (
 	gossipHTTP2PingTimeout     = 5 * time.Second
 )
 
+// maxDrainedResponseBytes is how much of a peer's response body a sender
+// reads and discards before closing it. A node's own answers to gossip and
+// bootstrap requests are a few dozen bytes.
+const maxDrainedResponseBytes = 4 * 1024
+
+// drainAndClose discards what is left of a peer's response body, up to
+// maxDrainedResponseBytes, and closes it. net/http puts an HTTP/1.1
+// connection back in its pool only when the response body was read to its
+// end. For a body closed unread it tries to read the rest itself, but gives
+// up after 50ms, and then closes the connection, so the next send to that
+// peer dials, and over TLS handshakes, again. Reading here makes reuse
+// independent of that race (#177); the read is bounded by the send's own
+// timeout. The byte bound keeps the peer from deciding how much the sender
+// reads: a longer body is closed unread and may cost the connection.
+func drainAndClose(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainedResponseBytes))
+	_ = body.Close()
+}
+
 // replayableRequestHeader is the header key net/http's Transport checks
 // before resending a POST that failed on a reused connection.
 const replayableRequestHeader = "Idempotency-Key"
 
 // HTTPTransport implements gossip communication over HTTP
 type HTTPTransport struct {
-	localNode      *Node
-	messageHandler func(*Message) error
+	localNode *Node
 	// client is verified by endpoint.Client once, when the transport is built
 	// or reconfigured, and reused by every Send. Re-verifying per send would
 	// inspect the transport while concurrent sends initialize it (#285).
 	client        *http.Client
 	clusterSecret string
-	mu            sync.RWMutex
 }
 
 // NewHTTPTransport creates a new HTTP-based transport.
@@ -264,7 +281,7 @@ func (t *HTTPTransport) Send(ctx context.Context, node *Node, msg *Message) erro
 	if err != nil {
 		return fmt.Errorf("failed to send message to %s: %w", url, err)
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("message rejected by %s with status: %d", node.ID, resp.StatusCode)
@@ -274,9 +291,7 @@ func (t *HTTPTransport) Send(ctx context.Context, node *Node, msg *Message) erro
 	return nil
 }
 
-// SetMessageHandler sets the handler for incoming messages
-func (t *HTTPTransport) SetMessageHandler(handler func(*Message) error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.messageHandler = handler
-}
+// SetMessageHandler does nothing. Inbound gossip reaches the node through its
+// HTTP server (/v1/gossip/message), not through this transport, which only
+// sends. The method remains because Transport requires it.
+func (t *HTTPTransport) SetMessageHandler(func(*Message) error) {}

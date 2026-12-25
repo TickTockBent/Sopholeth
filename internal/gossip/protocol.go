@@ -204,6 +204,17 @@ type Protocol struct {
 	seenMessages      *seenCache      // dedup cache of recent message IDs, guarded by seenMutex
 	seenMutex         sync.Mutex
 	dispatcher        *sendDispatcher // bounded async delivery for PUT, forward and ACK
+
+	// Shutdown state. stopContext ends when Stop begins; every background
+	// goroutine sends under it. lifecycleMutex guards stopped and makes
+	// spawn's background.Add exclusive with Stop's background.Wait.
+	stopContext    context.Context
+	cancelStop     context.CancelFunc
+	stopOnce       sync.Once
+	stopError      error
+	lifecycleMutex sync.Mutex
+	stopped        bool
+	background     sync.WaitGroup
 }
 
 type Transport interface {
@@ -239,6 +250,7 @@ func NewProtocol(localNode *Node, replicationFactor int, clusterSecret string) *
 		stopChan:          make(chan struct{}),
 		seenMessages:      newSeenCache(maxSeenMessages, seenMessageTTL, time.Now),
 	}
+	protocol.stopContext, protocol.cancelStop = context.WithCancel(context.Background())
 	defaultBootstrapClient, err := newBootstrapClient(nil)
 	if err != nil {
 		// A client without a transport gets a fresh default transport,
@@ -282,29 +294,58 @@ func (p *Protocol) Start(ctx context.Context) error {
 	// Create ticker before goroutine to avoid data race with Stop()
 	p.topologyTicker = time.NewTicker(30 * time.Second)
 
-	// Start periodic health checks
-	go p.startHealthCheck(ctx)
-
-	// Start periodic topology synchronization
-	go p.startTopologySync(ctx)
+	// Periodic health checks and topology synchronization end when ctx does
+	// or when the protocol stops, whichever is first.
+	runContext, cancelRun := context.WithCancel(ctx)
+	context.AfterFunc(p.stopContext, cancelRun)
+	p.spawn(func() { p.startHealthCheck(runContext) })
+	p.spawn(func() { p.startTopologySync(runContext) })
 
 	logging.Info("[%s] Gossip protocol started", p.localNode.ID)
 	return nil
 }
 
-func (p *Protocol) Stop() error {
-	// Stop topology sync
-	close(p.stopChan)
-	if p.topologyTicker != nil {
-		p.topologyTicker.Stop()
+// spawn runs task on a goroutine that Stop waits for. Once Stop has begun it
+// runs nothing and reports false.
+func (p *Protocol) spawn(task func()) bool {
+	p.lifecycleMutex.Lock()
+	defer p.lifecycleMutex.Unlock()
+	if p.stopped {
+		return false
 	}
-	// Abort in-flight gossip sends and discard queued ones.
-	p.dispatcher.stop()
+	p.background.Add(1)
+	go func() {
+		defer p.background.Done()
+		task()
+	}()
+	return true
+}
 
-	if p.transport != nil {
-		return p.transport.Stop()
-	}
-	return nil
+// Stop ends the protocol's background work and returns once it has all
+// exited: the health check, topology synchronization, peer announcements
+// with their retries, and the send dispatcher's workers. Sends in flight are
+// cancelled and queued ones discarded. A second call does nothing and
+// returns the first call's result.
+func (p *Protocol) Stop() error {
+	p.stopOnce.Do(func() {
+		p.lifecycleMutex.Lock()
+		p.stopped = true
+		p.lifecycleMutex.Unlock()
+
+		p.cancelStop()
+		close(p.stopChan)
+		if p.topologyTicker != nil {
+			p.topologyTicker.Stop()
+		}
+		// Abort in-flight gossip sends and discard queued ones.
+		p.dispatcher.stop()
+		p.background.Wait()
+
+		if p.transport != nil {
+			p.stopError = p.transport.Stop()
+		}
+	})
+	return p.stopError
 }
 
 // addPeer accepts new peers and unchanged advertisements. Unsigned referrals
@@ -569,6 +610,8 @@ func (p *Protocol) startHealthCheck(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-p.stopChan:
 			return
 		case <-ticker.C:
 			p.pingPeers(ctx)

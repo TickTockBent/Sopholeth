@@ -212,3 +212,35 @@ func TestStoreFailsWhenStoreFullWithStalledQuorum(t *testing.T) {
 		t.Fatalf("store returned %v, want storage capacity exceeded", err)
 	}
 }
+
+// TestStoreExpiryDoesNotIncludeTheQuorumWait covers #177: the store result's
+// expires_at was computed after Put returned, so on the pending path it was
+// late by the whole write timeout. The entry's lifetime starts when the node
+// stores it, before the quorum wait.
+func TestStoreExpiryDoesNotIncludeTheQuorumWait(t *testing.T) {
+	// Longer than the one-second resolution of expires_at, so a result that
+	// includes the wait differs from the stored entry by two seconds.
+	const writeTimeout = 2 * time.Second
+	stalledStream := openStalledQuorumStream(t, writeTimeout)
+
+	stored := toolContent(t, stalledStream.call("tools/call",
+		`{"name":"store","arguments":{"data":"value","ttl_seconds":600,"key":"expiry-key"}}`))
+	if stored["quorum_status"] != "pending" {
+		t.Fatalf("quorum_status = %v, want pending", stored["quorum_status"])
+	}
+	retrieved := toolContent(t, stalledStream.call("tools/call", `{"name":"retrieve","arguments":{"key":"expiry-key"}}`))
+
+	reportedExpiryText, _ := stored["expires_at"].(string)
+	actualExpiryText, _ := retrieved["expires_at"].(string)
+	reportedExpiry, reportedErr := time.Parse(time.RFC3339, reportedExpiryText)
+	actualExpiry, actualErr := time.Parse(time.RFC3339, actualExpiryText)
+	if reportedErr != nil || actualErr != nil {
+		t.Fatalf("expires_at values %q and %q are not RFC 3339 times", reportedExpiryText, actualExpiryText)
+	}
+	// Both are whole seconds and the store happens just after the estimate
+	// is taken, so they may fall either side of one second boundary.
+	if difference := reportedExpiry.Sub(actualExpiry).Abs(); difference > time.Second {
+		t.Fatalf("store reported expires_at %s, the stored entry expires at %s: %v apart after a %v quorum wait",
+			reportedExpiryText, actualExpiryText, difference, writeTimeout)
+	}
+}

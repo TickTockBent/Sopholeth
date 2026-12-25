@@ -35,6 +35,11 @@
   context value, `MemoryStore.GetStats`), close the WebSocket heartbeat stop
   channel with `sync.Once` instead of recovering from a double close, and
   correct a stale comment in the dashboard orchestrator (CLO-719).
+- Remove two more pieces of code nothing read (#177): the message handler
+  `HTTPTransport` stored and never called (inbound gossip arrives through the
+  node's HTTP server; `SetMessageHandler` stays as a no-op because the
+  `Transport` interface has it), and `WriteOperation.Error`, which nothing
+  ever set.
 
 ### HTTP ingress
 
@@ -66,6 +71,30 @@
   not forward each other's writes (up to 10 replication peers) and peers
   have similar limits; peers that share one address share one allowance. See
   [peer gossip and bootstrap](docs/configuration.md#peer-gossip-and-bootstrap).
+- Test that an empty `/v1/keys` listing is `{"keys":[]}` (#177). The handler
+  already answered that way, but the only test decoded the body into a
+  slice, which reads `null` and `[]` alike. The new test compares the body,
+  with and without `limit` and `prefix`.
+- Size the `/v1/gossip/message` body limit from the value and key limits
+  (#177). The path read up to the node's 10 MiB request ceiling whatever
+  `NODE_MAX_VALUE_BYTES` was, so a body a hundred times larger than any
+  message the node would store was read and parsed before the value check
+  refused it. The limit is now the size of the largest message the node's
+  limits admit: four thirds of the value limit for base64, twelve times the
+  key limit plus 384 bytes for a JSON-escaped key and message ID, and 8 KiB
+  for the rest (157,400 bytes with the defaults). `/v1/bootstrap` bodies are
+  limited to 8 KiB. There is no new setting; see
+  [storage and replication](docs/configuration.md#storage-and-replication).
+  - A longer body on either path is answered `413` before it is parsed, also
+    when it is sent without a `Content-Length`. A chunked body over the
+    10 MiB ceiling used to be answered `400 Failed to read request body`.
+  - `http_oversized_requests_total` now counts a body that runs past a limit
+    while it is read, on any route. It counted only requests that declared
+    an oversized `Content-Length`.
+  - Compatibility: a proxy in front of a node needs a body limit of at least
+    the gossip figure, as before. A peer whose own limits are higher than
+    this node's gets `413` for the messages this node would have refused
+    after parsing them.
 - Bound header, body, response and idle time and cap connections on the node
   HTTP server (#219). The server set no timeouts and accepted any number of
   connections, so a client could hold connections open indefinitely by
@@ -193,6 +222,26 @@
     tool error; it was truncated to `600`. `600.0` is still accepted. A
     number too large for an integer (`1e300`) is now clamped to the maximum
     TTL like any other large value; on amd64 it was stored with the minimum.
+- Refuse command-line arguments the node does not know (#177). The node
+  looked for the exact string `--mcp` among its arguments and ignored
+  everything else, so `--mcp=true`, `-mcp` and any typo started a standalone
+  node with standalone defaults (public network, port 8080, every
+  interface) where an embedded MCP node was meant. The command line is now
+  parsed: `--mcp`, `-mcp` and `--mcp=true` select MCP mode, `--mcp=false`
+  does not, `-h` and `--help` print the usage, and any other argument stops
+  the node with exit status 2 and the usage, before it binds a port.
+  Compatibility: a launcher that passed extra arguments, which were ignored,
+  must stop passing them.
+- Two MCP corrections (#177).
+  - `store` computed `expires_at` after the write returned, so a `pending`
+    result reported an expiry late by the whole `NODE_WRITE_TIMEOUT`. The
+    estimate is now taken when the write starts, which is when the node
+    stores the value, and matches what `retrieve` reports to within a
+    second.
+  - `notifications/initialized` sent with an `id` was answered with a
+    response that had neither a `result` nor an `error`. It now gets an
+    empty result, like `ping`. Without an `id` it is a notification and
+    still gets no reply.
 - Test the `store` tool's `pending` result over JSON-RPC (#131). The suite
   called `tools/call` only on a single node, where every write is confirmed.
   A test now stores through a node whose one peer never acknowledges and
@@ -232,6 +281,34 @@
   cluster were never stopped. `main` now waits for the whole shutdown
   sequence before logging "Shutdown complete." and exiting. A second signal
   exits at once. MCP mode already waited.
+- Tell seeds from peers in the startup log (#177). The line
+  `Node online. Peers: 3.` printed the number of configured bootstrap seeds,
+  so a node that reached none of them still reported three peers. It now
+  reads `Node online. Seeds: 3, peers: 0. Network: private`, with the peer
+  count taken from the peer table after bootstrap.
+- Report an unknown `NODE_LOG_LEVEL` (#177). A value that is not `debug`,
+  `info`, `warn` or `error` (for example `warning`) was ignored without a
+  word and the node logged at its default. It still keeps the default, and
+  now logs one warning that names the value and the level in effect. The
+  level itself is now read and set atomically; it was a plain variable
+  shared by every logging goroutine.
+- Exit on a second signal in MCP mode too (#177). A standalone node already
+  exited at once, with status 1, when a second SIGINT or SIGTERM arrived
+  during shutdown. An MCP node (`--mcp`) took the first signal and ignored
+  every later one, so it could not be interrupted during the drain of up to
+  10 seconds. Both modes now share one handler. An MCP node also registers
+  for signals before its HTTP listener starts serving, not after. A test now
+  runs the real binary in both modes and checks the second signal.
+- Make `Protocol.Stop` wait for the gossip background work, and safe to call
+  twice (#177). The health-check loop ignored `Stop` and ran until the
+  context given to `Start` ended. Announcing a joined node to each peer ran
+  on goroutines `Stop` did not track, under a context nothing cancelled and
+  with sleeps between three attempts, so a stopped node could go on sending
+  for up to about 18 seconds. A second `Stop` panicked on an already closed
+  channel. `Stop` now cancels the sends in flight, ends the backoff waits,
+  returns only when the health check, topology sync, announcements and send
+  workers have exited, and does nothing on a second call. A join handled
+  after `Stop` announces nothing.
 - `ClusterNode.Stop` now closes the local store as well as stopping gossip,
   which ends the store's cleanup worker and its stream subscriptions.
 - Close and join WebSocket connections on shutdown (#142). `http.Server`
@@ -340,6 +417,14 @@
   Any number of refused writes leave at most one sweep pending, the sweep
   works in the same 256-entry batches as before, and a full store of live
   entries never wakes the sweeper. No new setting.
+- Refuse writes to a closed store (#177). `MemoryStore.Put` after `Close`
+  stored the entry as usual, although the sweeper that would remove it at
+  expiry had stopped and stream subscribers were gone. It now returns
+  `ErrStoreClosed` and changes nothing; reads still answer from what the
+  store held. `ClusterNode.Stop` closes the store, so a client or peer write
+  that reaches a node after `Stop` gets that error (HTTP `500`) and is not
+  stored. In a normal shutdown the HTTP server has stopped taking requests
+  before `Stop` runs.
 - Add tests that fail when a request stalls behind the store lock (#280).
   Two earlier versions of the bounded storage paths held the lock for a whole
   pass and still passed every test. The new tests count work per lock hold
@@ -389,6 +474,42 @@
 
 ### Replication
 
+- Refuse peer messages with out-of-bounds identifiers or peer records, and
+  PUTs without a message ID or key (#177). Key, value and TTL were already
+  limited on peer writes; the rest of a message was limited only by the
+  transport, 10 MiB on either path. The dedup cache keeps up to 100,000
+  message IDs and the peer table keeps every advertised record, so both
+  could be made to hold far more than they were sized for. A node now
+  refuses, on HTTP gossip and on WebSocket frames in both directions:
+  - a `message_id` or `in_reply_to` longer than the key limit plus 64 bytes
+    (1088 by default). IDs from nodes older than #166, built from the key
+    and a clock, still fit;
+  - a PUT with no `message_id`. PUTs are deduplicated by ID, so the first
+    one without an ID was stored and the rest were dropped as its copies;
+  - a PUT with no `key`. It was stored and listed under an empty key that
+    the client API can neither write nor read;
+  - node IDs and an advertised peer record (`from`, `to`, and the strings in
+    `node_info`) that together exceed 8 KiB.
+
+  `/v1/gossip/message` answers `400`; a WebSocket frame is dropped and the
+  connection stays open. A refused message is not stored, acknowledged,
+  forwarded, sent to attached children or recorded as seen. This checks
+  shape and size only: any sender may still send, and an empty or unknown
+  `from` is handled as before. A message of an unknown type is still
+  answered `200` and ignored. No new setting or wire field. See
+  [node endpoints](docs/api.md#node-endpoints).
+- Read a peer's response before closing it, within bounds (#177).
+  - A gossip send closed the peer's response body unread. Go's HTTP client
+    keeps an HTTP/1.1 connection for reuse only when the body was read to
+    its end; for a body closed unread it reads the rest itself for at most
+    50 ms. So a send whose response body arrived a little after its headers
+    cost the connection, and the next message to that peer dialled (and over
+    TLS, handshook) again. Sends and bootstrap requests now read up to
+    4 KiB of the response before closing it, so reuse no longer depends on
+    that timing. A longer body is closed unread as before.
+  - A joining node decoded a seed's bootstrap response however long it was.
+    It now reads at most 10 MiB, the node's request-body ceiling, and treats
+    a longer response as a failed seed without using any of it.
 - Resend a gossip message that was written to a dead pooled connection
   (CLO-864). A node keeps HTTP connections to its peers open between sends.
   When a peer, or the proxy in front of it, closed an idle connection and the

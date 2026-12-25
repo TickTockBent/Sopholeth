@@ -105,3 +105,54 @@ func TestWriteLimitConfiguration(t *testing.T) {
 		t.Fatal("protocol TTL floor bypassed")
 	}
 }
+
+// TestMalformedPeerMessagesHaveNoSideEffects covers #177 at the entry every
+// peer message passes, HTTP gossip and WebSocket alike: a refused message is
+// not stored, not fanned out to children, and does not mark its ID seen.
+func TestMalformedPeerMessagesHaveNoSideEffects(t *testing.T) {
+	clusterNode := NewClusterNode("local", "localhost", 0, 8080, 1, 0, time.Second, "", "default")
+	t.Cleanup(clusterNode.store.(*storage.MemoryStore).Close)
+	observer := &writeObserver{}
+	clusterNode.SetChildBroadcaster(observer)
+	limits := clusterNode.WriteLimits()
+	overlongMessageID := strings.Repeat("m", limits.MaxMessageIDBytes()+1)
+	overlongNodeID := gossip.NodeID(strings.Repeat("n", GossipEnvelopeBytes+1))
+
+	for name, malformed := range map[string]*gossip.Message{
+		"PUT without a message ID":        {Type: gossip.MessageTypePut, From: "stranger", Key: "refused", Data: []byte("v")},
+		"PUT with an overlong message ID": {Type: gossip.MessageTypePut, From: "stranger", Key: "refused", Data: []byte("v"), MessageID: overlongMessageID},
+		"PUT without a key":               {Type: gossip.MessageTypePut, From: "stranger", Data: []byte("v"), MessageID: "shared-id"},
+		"PUT from an overlong node ID":    {Type: gossip.MessageTypePut, From: overlongNodeID, Key: "refused", Data: []byte("v"), MessageID: "shared-id"},
+		"SYNC with an overlong peer record": {Type: gossip.MessageTypeSync, From: "stranger", MessageID: "sync-id",
+			NodeInfo: &gossip.Node{ID: "advertised", Address: strings.Repeat("a", GossipEnvelopeBytes), HTTPPort: 8080, Enclave: "default"}},
+	} {
+		if err := clusterNode.HandleGossipMessage(malformed); !errors.Is(err, ErrMalformedMessage) {
+			t.Fatalf("%s: error = %v, want ErrMalformedMessage", name, err)
+		}
+		_, storedUnderKey := clusterNode.Get("refused")
+		_, storedUnderEmptyKey := clusterNode.Get("")
+		if storedUnderKey || storedUnderEmptyKey || len(observer.forwarded) != 0 || len(clusterNode.Topology()) != 0 {
+			t.Fatalf("%s: refused message had side effects", name)
+		}
+	}
+
+	// A refusal comes before the dedup cache: the ID two refused PUTs carried
+	// is still new.
+	if err := clusterNode.HandleGossipMessage(&gossip.Message{
+		Type: gossip.MessageTypePut, From: "stranger", Key: "accepted", Data: []byte("v"), TTL: 300, MessageID: "shared-id",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, stored := clusterNode.Get("accepted"); !stored || len(observer.forwarded) != 1 {
+		t.Fatal("a refused message marked its ID seen")
+	}
+
+	// At the bounds, a message is accepted.
+	atBounds := &gossip.Message{
+		Type: gossip.MessageTypePut, From: gossip.NodeID(strings.Repeat("n", GossipEnvelopeBytes)),
+		Key: "at-bounds", Data: []byte("v"), TTL: 300, MessageID: strings.Repeat("m", limits.MaxMessageIDBytes()),
+	}
+	if err := clusterNode.HandleGossipMessage(atBounds); err != nil {
+		t.Fatalf("message at the bounds: %v", err)
+	}
+}

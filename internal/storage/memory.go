@@ -165,9 +165,17 @@ func newMemoryStoreWithoutWorker(maxBytes int64) *MemoryStore {
 	}
 }
 
+// Put stores a copy of data under key for ttl, replacing any entry the key
+// had. It returns ErrStoreFull when the capacity limit prevents the write and
+// ErrStoreClosed after Close: a closed store has no sweeper to remove the
+// entry when it expires and no subscribers to tell, so it takes no writes.
 func (m *MemoryStore) Put(key string, data []byte, ttl time.Duration) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+
+	if m.closed {
+		return ErrStoreClosed
+	}
 
 	newCharge := entryCharge(key, len(data))
 
@@ -383,6 +391,10 @@ func (m *MemoryStore) sweepExpiredLocked(max int) int {
 	return removed
 }
 
+// Close stops the cleanup worker and ends every stream subscription. It is
+// safe to call more than once. After Close, Put returns ErrStoreClosed;
+// reads still answer from the entries the store held, without returning
+// expired ones.
 func (m *MemoryStore) Close() {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()

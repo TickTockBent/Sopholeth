@@ -209,6 +209,23 @@ matching). Current nodes generate 32 lowercase hex characters
 (128 random bits); older nodes used other formats, and those IDs are still
 accepted.
 
+A node refuses a peer message that is malformed or out of bounds, whoever
+sent it:
+
+- a `message_id` or `in_reply_to` longer than the key limit plus 64 bytes
+  (1088 bytes by default, which covers the IDs older nodes built from the
+  key);
+- a PUT without a `message_id` or without a `key`;
+- node IDs and an advertised peer record (`from`, `to`, and the strings in
+  `node_info`) that together exceed 8 KiB.
+
+`/v1/gossip/message` answers these `400`, and a body over the
+[gossip body limit](configuration.md#storage-and-replication) `413`. The same
+message in a WebSocket frame is dropped and the connection stays open. A
+refused message is not stored, acknowledged, forwarded or sent to attached
+children. A message of a type the node does not know is ignored and answered
+`200`.
+
 A forwarded PUT carries `hops`, the number of times it has been forwarded,
 omitted when 0. Nodes forward a PUT only while `hops` is below 8 (see
 [duplicates and late copies](architecture.md#duplicates-and-late-copies)).
@@ -220,8 +237,11 @@ control transport exposure, but CORS is not client authentication. See
 
 ## MCP tools
 
-Run the locally built `server --mcp` through an MCP client. The server hosts an
-embedded node and exposes these tool IDs:
+Run the locally built `server --mcp` through an MCP client. `--mcp` is the
+node's only command-line flag (`-mcp` and `--mcp=true` mean the same); any
+other argument stops the node with exit status 2 and a usage message, so a
+mistyped flag does not start a standalone node. The server hosts an embedded
+node and exposes these tool IDs:
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
@@ -242,8 +262,9 @@ minimum. A `ttl_seconds` that is not a number, or that has a fractional part
 not a string. An absent or empty `key` gets a generated one. A `null` `key` or
 `ttl_seconds` counts as not given.
 
-The store response's expiry is an estimate produced after the write completes.
-Use retrieve or exists for metadata from the actual stored entry.
+The store response's expiry is an estimate taken when the write starts, so
+it does not move with the time spent waiting for quorum. Use retrieve or
+exists for metadata from the actual stored entry.
 
 ### MCP protocol
 
@@ -271,6 +292,7 @@ found (`-32601`); clients of that revision then fall back to `initialize`.
 | Line or batch element is JSON but not an object | JSON-RPC error `-32600` with a null `id` |
 | Object with no `method` and no `result` or `error`, or a `method` that is not a string | JSON-RPC error `-32600` with the object's `id`, or null without one |
 | Response object (a `result` or `error`, no `method`) | No reply; the server sends the client no requests |
+| `notifications/initialized` sent with an `id` | Empty result; without an `id` it is a notification and gets no reply |
 | Line longer than 10 MiB | JSON-RPC error `-32600` with a null `id`; the line is discarded |
 
 One message may be at most 10 MiB (10,485,760 bytes), not counting the line

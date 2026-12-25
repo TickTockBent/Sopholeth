@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -76,13 +77,17 @@ func init() {
 }
 
 func main() {
-	// Detect --mcp before logging.Init so embedded-defaults override env-derived ones.
-	mcpMode := false
-	for _, arg := range os.Args[1:] {
-		if arg == "--mcp" {
-			mcpMode = true
-			break
-		}
+	// Read the command line before logging.Init so embedded-defaults override
+	// env-derived ones. An argument the node does not know stops it here:
+	// starting anyway would run a standalone node where --mcp was meant.
+	mcpMode, err := parseArguments(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprint(os.Stdout, commandLineUsage)
+		return
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "server: %v\n%s", err, commandLineUsage)
+		os.Exit(2)
 	}
 
 	if mcpMode {
@@ -357,8 +362,10 @@ func main() {
 	})
 	server.securityMW = securityMW
 
-	peerCount := len(bootstrapNodes)
-	logging.Info("Node online. Peers: %d. Network: %s", peerCount, network)
+	// Seeds are the addresses the node was given to bootstrap from; peers
+	// are the nodes bootstrap put in its peer table. A node whose seeds are
+	// all unreachable has seeds and no peers.
+	logging.Info("Node online. Seeds: %d, peers: %d. Network: %s", len(bootstrapNodes), len(clusterNode.Topology()), network)
 	logging.Info("  Node ID: %s", nodeID)
 	logging.Info("  HTTP: :%d  Gossip: :%d  Enclave: %s", httpPort, gossipPort, clusterNode.Enclave())
 	logging.Info("  Replication: %d  TTL range: %d-%ds  Write timeout: %ds", replicationFactor, minTTL, maxTTL, writeTimeout)
@@ -437,22 +444,23 @@ func main() {
 		cancel()
 	}
 
+	// Register for signals before the server takes its first request, in
+	// either mode. Room for two: the first starts shutdown and the second
+	// ends the process without waiting for it.
+	sigChan := make(chan os.Signal, 2)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+
 	if mcpMode {
 		// MCP drives lifecycle: when the host closes stdin, we shut down.
 		// SIGINT/SIGTERM are still honoured as a belt-and-braces fallback.
+		mcpCtx, mcpCancel := context.WithCancel(context.Background())
+		defer mcpCancel()
+		go handleShutdownSignals(sigChan, mcpCancel, os.Exit)
+
 		go func() {
 			if err := httpServer.Serve(listener); err != http.ErrServerClosed {
 				logging.Warn("HTTP server error: %v", err)
 			}
-		}()
-
-		sigChan := make(chan os.Signal, 1)
-		signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-		mcpCtx, mcpCancel := context.WithCancel(context.Background())
-		defer mcpCancel()
-		go func() {
-			<-sigChan
-			mcpCancel()
 		}()
 
 		srv := mcprpc.NewServer(clusterNode, os.Stdin, os.Stdout, minTTL, maxTTL)
@@ -468,26 +476,60 @@ func main() {
 	// returns as soon as Shutdown closes the listener, before the drain and
 	// the cluster cleanup have run, so main waits for shutdownDone; returning
 	// from main earlier would cut in-flight requests off mid-drain (#151).
-	// A second signal skips the wait and exits at once.
-	sigChan := make(chan os.Signal, 2)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	shutdownDone := make(chan struct{})
-	go func() {
-		<-sigChan
-		go func() {
-			<-sigChan
-			logging.Warn("Second signal received; exiting without finishing shutdown.")
-			os.Exit(1)
-		}()
+	go handleShutdownSignals(sigChan, func() {
 		shutdown()
 		close(shutdownDone)
-	}()
+	}, os.Exit)
 
 	if err := httpServer.Serve(listener); err != http.ErrServerClosed {
 		log.Fatalf("HTTP server error: %v", err)
 	}
 	<-shutdownDone
 	logging.Info("Shutdown complete.")
+}
+
+// forcedExitCode is the process exit status when a second signal cuts
+// shutdown short.
+const forcedExitCode = 1
+
+// handleShutdownSignals waits for a signal and runs beginShutdown. A second
+// signal, at any point after the first, calls exit with forcedExitCode
+// without waiting for the shutdown to finish, so an operator is never left
+// with a process that ignores signals while it drains.
+func handleShutdownSignals(signals <-chan os.Signal, beginShutdown func(), exit func(int)) {
+	<-signals
+	go func() {
+		<-signals
+		logging.Warn("Second signal received; exiting without finishing shutdown.")
+		exit(forcedExitCode)
+	}()
+	beginShutdown()
+}
+
+const commandLineUsage = `usage: server [--mcp]
+
+  --mcp   serve MCP over stdio with an embedded node
+
+Everything else is set through NODE_* environment variables; see
+docs/configuration.md.
+`
+
+// parseArguments reads the node's command line, which has one optional flag.
+// --mcp, -mcp, --mcp=true and --mcp=false are accepted, as the flag package
+// reads them. Any other flag, a value that is not a boolean, or a positional
+// argument is an error, and -h or --help returns flag.ErrHelp.
+func parseArguments(arguments []string) (mcpMode bool, err error) {
+	flagSet := flag.NewFlagSet("server", flag.ContinueOnError)
+	flagSet.SetOutput(io.Discard) // main prints the error and the usage
+	flagSet.BoolVar(&mcpMode, "mcp", false, "serve MCP over stdio with an embedded node")
+	if err := flagSet.Parse(arguments); err != nil {
+		return false, err
+	}
+	if flagSet.NArg() > 0 {
+		return false, fmt.Errorf("unexpected argument %q", flagSet.Arg(0))
+	}
+	return mcpMode, nil
 }
 
 // envInt reads an environment variable as int with a default fallback.
@@ -926,10 +968,37 @@ func (s *HTTPServer) verifyGossipSignature(w http.ResponseWriter, r *http.Reques
 	return true
 }
 
-func (s *HTTPServer) gossipHandler(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(r.Body)
+// readPeerBody reads a peer request body of at most maxBodyBytes. It answers
+// 413 and counts the request when the body is longer, declared or not, and
+// 400 when it cannot be read; ok is false in both cases.
+func (s *HTTPServer) readPeerBody(w http.ResponseWriter, r *http.Request, maxBodyBytes int64) (body []byte, ok bool) {
+	refuseOversized := func() {
+		s.securityMW.RecordOversizedRequest()
+		http.Error(w, fmt.Sprintf("Request body too large: limit is %d bytes", maxBodyBytes), http.StatusRequestEntityTooLarge)
+	}
+	if r.ContentLength > maxBodyBytes {
+		refuseOversized()
+		return nil, false
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			refuseOversized()
+			return nil, false
+		}
 		http.Error(w, "Failed to read request body", http.StatusBadRequest)
+		return nil, false
+	}
+	return body, true
+}
+
+func (s *HTTPServer) gossipHandler(w http.ResponseWriter, r *http.Request) {
+	// The body limit follows the value and key limits, so a body too long to
+	// hold a message this node would accept is refused before it is read in
+	// full or parsed (#177).
+	body, ok := s.readPeerBody(w, r, s.clusterNode.WriteLimits().MaxGossipBodyBytes())
+	if !ok {
 		return
 	}
 
@@ -948,6 +1017,10 @@ func (s *HTTPServer) gossipHandler(w http.ResponseWriter, r *http.Request) {
 	if err := s.clusterNode.HandleGossipMessage(gossipMsg); err != nil {
 		if errors.Is(err, cluster.ErrValueTooLarge) || errors.Is(err, cluster.ErrKeyTooLong) {
 			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
+		if errors.Is(err, cluster.ErrMalformedMessage) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		http.Error(w, fmt.Sprintf("Gossip error: %v", err), http.StatusInternalServerError)
@@ -970,9 +1043,9 @@ func (s *HTTPServer) bootstrapHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		http.Error(w, "Failed to read request body", http.StatusBadRequest)
+	// A bootstrap request is one peer record and nothing else (#177).
+	body, ok := s.readPeerBody(w, r, cluster.GossipEnvelopeBytes)
+	if !ok {
 		return
 	}
 
