@@ -22,9 +22,32 @@ import (
 	"sopholeth/internal/buildinfo"
 	"sopholeth/internal/cluster"
 	"sopholeth/internal/storage"
+	"sopholeth/internal/transport/ws"
 )
 
 const defaultStoreTTLSeconds = 30 * 60
+
+// MaxFrameBytes is the largest JSON-RPC message the server reads from one
+// line of input, not counting the line terminator. It is the node's one
+// envelope size, ws.MaxFrameBytes (10 MiB), which also caps HTTP request
+// bodies and WebSocket messages, so no surface accepts a larger write than
+// another.
+//
+// The frame limit is separate from the value limit. A store call carries the
+// value as a JSON string in "data", and the node checks the decoded value
+// against NODE_MAX_VALUE_BYTES (default 100 KiB) after parsing. JSON
+// escaping can make the serialized string up to six times the decoded size
+// (every byte written as \u00XX), so a default-size value needs at most
+// about 600 KiB of frame, plus up to 6 KiB for a 1 KiB key and a few hundred
+// bytes of envelope. If NODE_MAX_VALUE_BYTES is raised, a value of up to
+// about 1.6 MiB fits however it is escaped, a value that needs little
+// escaping fits up to nearly 10 MiB, and above that the frame limit refuses
+// the call first, as the HTTP body cap does for PUT.
+const MaxFrameBytes = int(ws.MaxFrameBytes)
+
+// readBufferBytes is the size of the input buffer. It bounds how much is
+// read at a time, not how long a line may be; MaxFrameBytes does that.
+const readBufferBytes = 64 * 1024
 
 // supportedProtocolVersions lists the MCP revisions this server implements,
 // newest first. Each was checked against its published lifecycle, tools and
@@ -72,19 +95,57 @@ type Server struct {
 	in  *bufio.Reader
 	out io.Writer
 
+	maxFrameBytes int
+
 	writeMu sync.Mutex
 }
 
 func NewServer(cn *cluster.ClusterNode, in io.Reader, out io.Writer, minTTL, maxTTL int) *Server {
-	// Large initial buffer so big PUT payloads (capped at storage limits)
-	// don't trip bufio's default 64KB line limit.
-	br := bufio.NewReaderSize(in, 1<<20)
 	return &Server{
-		cluster: cn,
-		minTTL:  minTTL,
-		maxTTL:  maxTTL,
-		in:      br,
-		out:     out,
+		cluster:       cn,
+		minTTL:        minTTL,
+		maxTTL:        maxTTL,
+		in:            bufio.NewReaderSize(in, readBufferBytes),
+		out:           out,
+		maxFrameBytes: MaxFrameBytes,
+	}
+}
+
+// inboundFrame is one line of input: its payload without the terminator, or
+// a marker that the line was longer than the frame limit and was discarded.
+type inboundFrame struct {
+	payload   []byte
+	oversized bool
+}
+
+// readFrame reads one line. It never holds more than maxFrameBytes of a line
+// (plus its terminator and one read buffer): once a line passes the limit,
+// what was collected is released and the rest of the line is read and
+// dropped up to its newline, so the next line starts clean. A final line
+// without a newline is returned together with io.EOF.
+func readFrame(reader *bufio.Reader, maxFrameBytes int) (inboundFrame, error) {
+	const terminatorAllowance = len("\r\n")
+	var frame inboundFrame
+	for {
+		fragment, readErr := reader.ReadSlice('\n')
+		if !frame.oversized {
+			if len(frame.payload)+len(fragment) > maxFrameBytes+terminatorAllowance {
+				frame = inboundFrame{oversized: true}
+			} else {
+				frame.payload = append(frame.payload, fragment...)
+			}
+		}
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			continue
+		}
+		if !frame.oversized {
+			frame.payload = bytes.TrimSuffix(frame.payload, []byte("\n"))
+			frame.payload = bytes.TrimSuffix(frame.payload, []byte("\r"))
+			if len(frame.payload) > maxFrameBytes {
+				frame = inboundFrame{oversized: true}
+			}
+		}
+		return frame, readErr
 	}
 }
 
@@ -96,24 +157,21 @@ func (s *Server) Run(ctx context.Context) error {
 	defer wg.Wait()
 
 	// Buffered + ctx-aware send so a Run() exit via ctx cancellation
-	// doesn't strand the reader goroutine forever blocked on `lines <-`.
-	// ReadBytes still pins the goroutine until stdin closes, but that's
+	// doesn't strand the reader goroutine forever blocked on `frames <-`.
+	// The read still pins the goroutine until stdin closes, but that's
 	// always finite — the parent closes our stdin when it tears us down.
-	lines := make(chan []byte, 1)
+	frames := make(chan inboundFrame, 1)
 	readErr := make(chan error, 1)
 	go func() {
-		defer close(lines)
+		defer close(frames)
 		for {
-			line, err := s.in.ReadBytes('\n')
-			if len(line) > 0 {
-				line = bytes.TrimRight(line, "\r\n")
-				if len(line) > 0 {
-					select {
-					case lines <- line:
-					case <-ctx.Done():
-						readErr <- ctx.Err()
-						return
-					}
+			frame, err := readFrame(s.in, s.maxFrameBytes)
+			if frame.oversized || len(frame.payload) > 0 {
+				select {
+				case frames <- frame:
+				case <-ctx.Done():
+					readErr <- ctx.Err()
+					return
 				}
 			}
 			if err != nil {
@@ -127,7 +185,7 @@ func (s *Server) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case line, ok := <-lines:
+		case frame, ok := <-frames:
 			if !ok {
 				err := <-readErr
 				if errors.Is(err, io.EOF) {
@@ -135,11 +193,20 @@ func (s *Server) Run(ctx context.Context) error {
 				}
 				return err
 			}
+			if frame.oversized {
+				// The request id went with the discarded line, so the error
+				// carries a null id. The server stays up for the next line.
+				oversizedError := nullIDError(codeInvalidRequest,
+					fmt.Sprintf("message exceeds the %d-byte frame limit and was discarded", s.maxFrameBytes))
+				oversizedError.Error.Data = map[string]any{"max_frame_bytes": s.maxFrameBytes}
+				s.writeMessage(oversizedError)
+				continue
+			}
 			wg.Add(1)
 			go func(raw []byte) {
 				defer wg.Done()
 				s.dispatch(ctx, raw)
-			}(line)
+			}(frame.payload)
 		}
 	}
 }

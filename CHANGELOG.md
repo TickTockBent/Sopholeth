@@ -80,6 +80,14 @@
   `tools/call` (#129). It returned method not found (`-32601`), which is for
   unknown RPC methods, and an empty name gave the message "unknown tool: ".
   Failures of a tool that ran still come back as `isError: true` results.
+- Bound the size of one MCP message (#128). The server read each line with no
+  limit; the 1 MiB buffer was a starting size, not a cap, so a line of any
+  length was held in memory. A message may now be at most 10 MiB, the same
+  envelope as HTTP bodies and WebSocket messages. A longer line is dropped as
+  it is read, answered with `-32600` and a null `id`, and the server carries
+  on with the next line. The value limit (`NODE_MAX_VALUE_BYTES`) still
+  applies to the decoded `data` of a `store`; see
+  [MCP defaults](docs/configuration.md#mcp-defaults).
 
 ### Node lifecycle
 

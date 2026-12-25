@@ -230,3 +230,11 @@ found (`-32601`); clients of that revision then fall back to `initialize`.
 | `tools/call` with an unknown or empty tool name | JSON-RPC error `-32602` |
 | A tool ran and failed, including bad arguments | Result with `isError: true` |
 | Line is not valid JSON | JSON-RPC error `-32700` with a null `id` |
+| Line longer than 10 MiB | JSON-RPC error `-32600` with a null `id`; the line is discarded |
+
+One message may be at most 10 MiB (10,485,760 bytes), not counting the line
+terminator. A longer line is read and dropped without being held in memory,
+answered with one error whose `data.max_frame_bytes` gives the limit, and the
+server goes on to the next line. The `id` is null because the request was not
+parsed. See [MCP defaults](configuration.md#mcp-defaults) for how this relates
+to the value limit.
