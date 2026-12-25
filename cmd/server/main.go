@@ -176,6 +176,11 @@ func main() {
 		log.Fatalf("NODE_TRUST_PROXY: %v", trustProxyErr)
 	}
 	enclave := os.Getenv("NODE_ENCLAVE") // default: "default"
+	// Peers refuse a longer ID or enclave name, so a node that started with
+	// one would be listed by nobody. Stop here, before contacting any peer.
+	if err := checkIdentityFitsPeerRecord(nodeID, enclave); err != nil {
+		log.Fatalf("%v", err)
+	}
 	network := os.Getenv("NODE_NETWORK")
 	if network == "" {
 		network = defaultNetwork

@@ -1,6 +1,10 @@
 package main
 
-import "fmt"
+import (
+	"fmt"
+
+	"sopholeth/internal/gossip"
+)
 
 // identitySettings is what the operator set for the node's gossip identity.
 type identitySettings struct {
@@ -45,4 +49,23 @@ func identityWarnings(settings identitySettings) []string {
 		warnings = append(warnings, message)
 	}
 	return warnings
+}
+
+// checkIdentityFitsPeerRecord refuses a NODE_ID or NODE_ENCLAVE longer than
+// peers accept in a peer record (gossip.ValidatePeerRecord, #211). A node
+// started with a longer one would run, and every peer would refuse its
+// bootstrap request and its announcements, so it would never be listed or
+// replicated to and nothing in its own log would say why. The limits are the
+// peers' own constants. The message gives the setting and the lengths, not
+// the value.
+func checkIdentityFitsPeerRecord(nodeID, enclave string) error {
+	if len(nodeID) > gossip.MaxNodeIDBytes {
+		return fmt.Errorf("NODE_ID is %d bytes; the limit is %d bytes, and peers refuse a node with a longer ID",
+			len(nodeID), gossip.MaxNodeIDBytes)
+	}
+	if len(enclave) > gossip.MaxEnclaveBytes {
+		return fmt.Errorf("NODE_ENCLAVE is %d bytes; the limit is %d bytes, and peers refuse a node with a longer enclave name",
+			len(enclave), gossip.MaxEnclaveBytes)
+	}
+	return nil
 }

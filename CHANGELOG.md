@@ -321,6 +321,13 @@
   could end the process at once, with no shutdown. A signal received from
   that line on now waits until the handler starts and begins a normal
   shutdown. A signal earlier in startup still ends the process at once.
+- Refuse to start with a `NODE_ID` or `NODE_ENCLAVE` longer than 128 bytes
+  (CLO-890). Peers have refused a peer record with a longer ID or enclave
+  name since #211, so such a node started, was listed by no peer, and logged
+  nothing about it. It now exits at startup with a message that names the
+  setting and the limit, before it contacts any peer, in standalone and
+  `--mcp` mode alike. The limits are the ones peers apply
+  (`gossip.MaxNodeIDBytes`, `gossip.MaxEnclaveBytes`).
 - Generate node IDs and keys from random bytes only (CLO-395). A node started
   without `NODE_ID` took `node-<nanosecond clock>`, so two nodes started in
   the same clock tick shared an ID; it now takes `node-` and 16 random hex
