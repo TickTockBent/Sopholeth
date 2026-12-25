@@ -487,6 +487,26 @@
     past a dead seed and a seed that takes no children, or stays on HTTP
     gossip when no seed takes children, and each time returns a value
     written on a peer through `retrieve` over stdio.
+  - A write keeps its identity from the node that accepted it to a transient
+    under another substrate: the HTTP gossip send and each substrate's
+    fan-out carry the message ID the writer assigned, `from` names the
+    writer at every hop and never the last hop, and the hop count a child
+    receives is the one its parent received, since a fan-out is not a
+    forward.
+  - A transient that gets a second copy of a message, by HTTP gossip or from
+    a new parent that had not seen it, does not store it again or restart its
+    local lifetime. The same key and value under a new message ID is stored
+    again.
+  - With two substrates of one enclave and one of another in each other's
+    peer tables, and a transient under each, a write reaches the substrates
+    and transients of its own enclave and nothing in the other, in both
+    directions. A transient whose hello names another enclave than its
+    substrate's is accepted and welcomed, stays attached, and receives no
+    write of either enclave.
+  - A client write on a transient reaches all three substrates of its
+    enclave, a peer that is not a substrate, the transients under each
+    substrate and the other child of its own parent, and is not sent back
+    down to the transient that wrote it.
 
   Tests only. They found one gap, since fixed (CLO-886, below): a transient
   turned away at a full substrate did not dial the alternatives in that
