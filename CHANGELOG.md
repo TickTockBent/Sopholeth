@@ -222,6 +222,15 @@
   Any number of refused writes leave at most one sweep pending, the sweep
   works in the same 256-entry batches as before, and a full store of live
   entries never wakes the sweeper. No new setting.
+- Add tests that fail when a request stalls behind the store lock (#280).
+  Two earlier versions of the bounded storage paths held the lock for a whole
+  pass and still passed every test. The new tests count work per lock hold
+  instead of measuring time, with an injected clock for expiry: a sweep of
+  entries that expire together takes one lock hold per 256 entries and a
+  waiting `Get` runs between holds; a write to a store full of expired entries
+  removes only what it needs, at most 256; and `GET /v1/keys` without a limit
+  lets writes complete between its 1000-key pages. A benchmark measures a
+  write while the whole keyspace is being listed. No behavior change.
 
 ### Replication
 
