@@ -2,7 +2,6 @@ package node
 
 import (
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -21,7 +20,6 @@ type SecurityMetrics struct {
 	rateLimitedRequests       prometheus.Counter
 	globalRateLimitedRequests prometheus.Counter
 	oversizedRequests         prometheus.Counter
-	suspiciousRequests        prometheus.Counter
 }
 
 var (
@@ -44,16 +42,11 @@ func newSecurityMetrics() *SecurityMetrics {
 				Name: "http_oversized_requests_total",
 				Help: "Total number of oversized requests rejected",
 			}),
-			suspiciousRequests: prometheus.NewCounter(prometheus.CounterOpts{
-				Name: "http_suspicious_requests_total",
-				Help: "Total number of suspicious requests detected",
-			}),
 		}
 		prometheus.MustRegister(
 			sharedSecurityMetrics.rateLimitedRequests,
 			sharedSecurityMetrics.globalRateLimitedRequests,
 			sharedSecurityMetrics.oversizedRequests,
-			sharedSecurityMetrics.suspiciousRequests,
 		)
 	})
 	return sharedSecurityMetrics
@@ -86,7 +79,7 @@ func NewSecurityMiddleware(config SecurityConfig) *SecurityMiddleware {
 //
 // Either way, applying the client rate limit here was the F6 burn-in
 // symptom: peer-to-peer gossip got 429'd and the cluster broke at modest
-// volumes (#86). Other security checks (size, scanner, headers) still
+// volumes (#86). Other security checks (size, headers) still
 // apply to peer endpoints.
 var peerEndpoints = map[string]bool{
 	"/v1/gossip/message": true,
@@ -122,13 +115,6 @@ func (sm *SecurityMiddleware) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// Check for suspicious patterns
-		if sm.isSuspiciousRequest(r) {
-			sm.metrics.suspiciousRequests.Inc()
-			http.Error(w, "Forbidden", http.StatusForbidden)
-			return
-		}
-
 		next.ServeHTTP(w, r)
 	})
 }
@@ -137,7 +123,6 @@ func (sm *SecurityMiddleware) applySecurityHeaders(w http.ResponseWriter) {
 	// Basic security headers
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("X-XSS-Protection", "1; mode=block")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	w.Header().Set("Content-Security-Policy", "default-src 'self'")
 
@@ -149,36 +134,6 @@ func (sm *SecurityMiddleware) getClientIP(r *http.Request) string {
 		return clientAddr.String()
 	}
 	return r.RemoteAddr
-}
-
-func (sm *SecurityMiddleware) isSuspiciousRequest(r *http.Request) bool {
-	userAgent := r.Header.Get("User-Agent")
-
-	// Block known vulnerability scanners by user-agent.
-	// Only scanner-specific tools — not general-purpose HTTP libraries.
-	// The API is permissionless; python-requests, curl, etc. are legitimate clients.
-	scannerUAs := []string{
-		"sqlmap",
-		"nikto",
-		"nmap",
-		"masscan",
-		"gobuster",
-		"dirbuster",
-	}
-
-	userAgentLower := strings.ToLower(userAgent)
-	for _, scanner := range scannerUAs {
-		if strings.Contains(userAgentLower, scanner) {
-			return true
-		}
-	}
-
-	// No URL pattern matching. The store treats keys and
-	// values as opaque bytes — there is no SQL layer, no HTML rendering, and no
-	// filesystem access. Substring checks on URLs would false-positive on legitimate
-	// keys like "user_selection", "drop_zone", or "script_output".
-
-	return false
 }
 
 // MaxRequestSize returns the configured maximum request body size in bytes.

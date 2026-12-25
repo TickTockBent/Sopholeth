@@ -45,6 +45,13 @@
   served but not listed.
 - Answer a request with no key (`/v1/data/`) with `400 key must not be empty`
   (CLO-719). It was answered `400 key must not contain '/'`.
+- Stop refusing requests by User-Agent and stop sending `X-XSS-Protection`
+  (CLO-719). The node answered `403` when the User-Agent named one of six
+  scanners (`sqlmap`, `nikto`, `nmap`, `masscan`, `gobuster`, `dirbuster`). A
+  client chooses its own User-Agent, so the list stopped nothing. The
+  `http_suspicious_requests_total` metric goes with it. Browsers have removed
+  the filter `X-XSS-Protection` controlled; the `Content-Security-Policy`
+  header stays.
 - Bound header, body, response and idle time and cap connections on the node
   HTTP server (#219). The server set no timeouts and accepted any number of
   connections, so a client could hold connections open indefinitely by
@@ -162,9 +169,12 @@
     So is an object with no `method`, or with a `method` that is not a
     string, answered with the object's `id` when it has one. Text that is not
     JSON is still `-32700`.
-  - `store` refuses a `key` that is not a string, `null` included, with a
-    tool error. It ignored such a key and stored the value under a generated
-    one. An absent or empty `key` still gets a generated key.
+  - `store` refuses a `key` that is not a string with a tool error. It
+    ignored such a key and stored the value under a generated one. An absent
+    or empty `key` still gets a generated key.
+  - A `null` `key` or `ttl_seconds` counts as not given, since some clients
+    send `null` for the arguments they leave out. A `null` `ttl_seconds` was
+    refused before.
   - `store` refuses a `ttl_seconds` with a fractional part (`600.7`) with a
     tool error; it was truncated to `600`. `600.0` is still accepted. A
     number too large for an integer (`1e300`) is now clamped to the maximum
