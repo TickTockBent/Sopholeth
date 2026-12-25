@@ -88,9 +88,13 @@ type Entry struct {
 }
 
 type MemoryStore struct {
-	data         map[string]*Entry
-	mutex        sync.RWMutex
-	cleanup      chan bool
+	data    map[string]*Entry
+	mutex   sync.RWMutex
+	cleanup chan bool
+	// sweepWake asks the cleanup worker to sweep now instead of at its next
+	// tick (#290). It holds at most one pending request, so any number of
+	// refused writes ask for at most one further sweep. It is never closed.
+	sweepWake    chan struct{}
 	maxBytes     int64 // 0 = unlimited
 	currentBytes int64 // sum of entryCharge over every entry in data
 	now          func() time.Time
@@ -120,16 +124,22 @@ func entryCharge(key string, valueLength int) int64 {
 // EntryOverheadBytes. When the limit is reached, writes are rejected with
 // ErrStoreFull.
 func NewMemoryStore(maxBytes int64) *MemoryStore {
-	store := &MemoryStore{
+	store := newMemoryStoreWithoutWorker(maxBytes)
+	go store.startCleanupWorker()
+	return store
+}
+
+// newMemoryStoreWithoutWorker builds the store but does not start the cleanup
+// worker, so tests can see a pending sweep request before anything takes it.
+func newMemoryStoreWithoutWorker(maxBytes int64) *MemoryStore {
+	return &MemoryStore{
 		data:        make(map[string]*Entry),
 		cleanup:     make(chan bool),
+		sweepWake:   make(chan struct{}, 1),
 		maxBytes:    maxBytes,
 		now:         time.Now,
 		subscribers: make(map[*Subscription]struct{}),
 	}
-
-	go store.startCleanupWorker()
-	return store
 }
 
 func (m *MemoryStore) Put(key string, data []byte, ttl time.Duration) error {
@@ -169,6 +179,14 @@ func (m *MemoryStore) Put(key string, data []byte, ttl time.Duration) error {
 		}
 
 		if (m.currentBytes - oldCharge + newCharge) > m.maxBytes {
+			// #290: the write is refused either way. If the reclaim stopped
+			// at its cap with more expired entries still at the head of the
+			// heap, the sweeper can free them now instead of at its next
+			// tick. When the head is live there is nothing to reclaim, so a
+			// full store of live entries never wakes the sweeper.
+			if reclaimed >= DefaultSweepBatch && len(m.expiryHeap) > 0 && !now.Before(m.expiryHeap[0].ExpiresAt) {
+				m.wakeSweeper()
+			}
 			return ErrStoreFull
 		}
 	}
@@ -256,9 +274,21 @@ func (m *MemoryStore) startCleanupWorker() {
 		select {
 		case <-ticker.C:
 			m.sweepBatch()
+		case <-m.sweepWake:
+			m.sweepBatch()
 		case <-m.cleanup:
 			return
 		}
+	}
+}
+
+// wakeSweeper asks the cleanup worker to sweep now. It never blocks: when a
+// request is already pending the new one is dropped, because the pending one
+// leads to a sweep that starts after this call and sees the same backlog.
+func (m *MemoryStore) wakeSweeper() {
+	select {
+	case m.sweepWake <- struct{}{}:
+	default:
 	}
 }
 
