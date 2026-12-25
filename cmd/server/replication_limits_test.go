@@ -32,13 +32,14 @@ const largestDefaultKeyValueLimit = 7848480
 
 // routerNodeOptions configures a routerNode. Zero values mean: the default
 // write limits, replication factor 3, a 30-second write timeout, unlimited
-// storage and no seeds.
+// storage, no seeds and no cluster secret (open gossip).
 type routerNodeOptions struct {
 	limits            cluster.WriteLimits
 	replicationFactor int
 	writeTimeout      time.Duration
 	maxStorageBytes   int64
 	seeds             []string
+	clusterSecret     string
 }
 
 // routerNode is one node behind the production HTTP wiring on a real
@@ -72,7 +73,7 @@ func newRouterNode(t *testing.T, nodeID string, options routerNodeOptions) *rout
 	listenPort := listener.Addr().(*net.TCPAddr).Port
 
 	clusterNode := cluster.NewClusterNode(nodeID, "127.0.0.1", listenPort, listenPort,
-		options.replicationFactor, options.maxStorageBytes, options.writeTimeout, "", "default")
+		options.replicationFactor, options.maxStorageBytes, options.writeTimeout, options.clusterSecret, "default")
 	if err := clusterNode.SetWriteLimits(options.limits); err != nil {
 		t.Fatalf("write limits: %v", err)
 	}

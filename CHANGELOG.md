@@ -753,6 +753,33 @@
   now names the field and the type it should hold, and nothing the peer
   chose. The connection is closed with `1003` as before. No stored value was
   involved: a hello carries none.
+- Finish the opacity and local-lifetime tests (#183). No node behaviour
+  changes beyond the hello log line above.
+  - Duplicate, late and delayed copies, under the policy of #152. A second
+    copy of a write inside the duplicate window is answered `200` and
+    otherwise dropped: not stored, so the local lifetime still runs from the
+    first accept, not ACKed, not forwarded and not handed to attached
+    children. A copy that arrives after the node has forgotten its ID is
+    treated as a first delivery: stored again for the whole TTL, ACKed,
+    handed to children and forwarded with the hop count it arrived with plus
+    one, and a forgotten copy at the hop limit is stored and ACKed and goes
+    no further. The window is 180 seconds to the nanosecond on an injected
+    clock. An original that arrives after the write that replaced it is
+    stored like any write, so the node holds the one delivered last,
+    whatever the messages' timestamps say, and two nodes that receive the
+    two in opposite orders hold different values. The same holds down a
+    WebSocket attachment, and the duplicate is not sent down the pipe.
+  - Expiry in the canary. On an injected store clock, values that expire and
+    are removed by the sweep or by a write to a full store appear in no log
+    line, and their `expire` events carry the key and revision only.
+  - The canary now runs a second time with a cluster secret set, where it
+    also sends unsigned and wrongly signed peer requests and WebSocket
+    frames.
+  - Values of one length and very different content (text, JSON, HTML, NUL
+    bytes, lookalikes of a gossip PUT, an ACK, a key and a TTL header) get
+    the same answer, store write, lifetime, fan-out, wire TTL and hop count,
+    ACK and hand-off to children, as a client write and as a relayed copy,
+    and expire at the same instant.
 - Refuse peer messages with out-of-bounds identifiers or peer records, and
   PUTs without a message ID or key (#177). Key, value and TTL were already
   limited on peer writes; the rest of a message was limited only by the

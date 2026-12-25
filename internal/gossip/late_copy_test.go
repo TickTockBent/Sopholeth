@@ -354,3 +354,43 @@ func TestHopsSurviveWireForm(t *testing.T) {
 		t.Fatal("a message without a hops field did not read as hop 0")
 	}
 }
+
+// The duplicate window as docs/architecture.md gives it ("A node remembers
+// each message ID for 180 seconds ... The cache holds at most 100,000 IDs"),
+// to the nanosecond, on Protocol.MarkSeen, the one call the cluster layer
+// makes to decide whether a PUT is a copy (#183). A copy one nanosecond
+// inside the window is a duplicate. A copy at the end of the window is new
+// again, and is then remembered for a whole window of its own. Two IDs are
+// probed once each, so the test does not depend on whether a duplicate
+// arrival moves the end of the window, which the documents do not say.
+func TestDuplicateWindowEndsExactlyAtItsDocumentedLength(t *testing.T) {
+	const (
+		documentedWindow    = 180 * time.Second
+		documentedCacheSize = 100_000
+	)
+	if seenMessageTTL != documentedWindow || maxSeenMessages != documentedCacheSize {
+		t.Fatalf("the duplicate window is %v over at most %d IDs; docs/architecture.md says %v and %d",
+			seenMessageTTL, maxSeenMessages, documentedWindow, documentedCacheSize)
+	}
+	clock := newLockedClock()
+	protocol := NewProtocol(&Node{ID: "local", Address: "localhost", Port: 9090, HTTPPort: 8080}, 3, "")
+	protocol.seenMessages = newSeenCache(maxSeenMessages, seenMessageTTL, clock.now)
+
+	for _, messageID := range []string{"probed-inside-the-window", "probed-at-its-end"} {
+		if protocol.MarkSeen(messageID) {
+			t.Fatalf("first delivery of %s reported as a duplicate", messageID)
+		}
+	}
+	clock.advance(documentedWindow - time.Nanosecond)
+	if !protocol.MarkSeen("probed-inside-the-window") {
+		t.Fatalf("a copy %v after the first delivery was not a duplicate; the window is %v", documentedWindow-time.Nanosecond, documentedWindow)
+	}
+	clock.advance(time.Nanosecond)
+	if protocol.MarkSeen("probed-at-its-end") {
+		t.Fatalf("a copy %v after the first delivery was still a duplicate; the window is %v and no longer", documentedWindow, documentedWindow)
+	}
+	clock.advance(documentedWindow - time.Nanosecond)
+	if !protocol.MarkSeen("probed-at-its-end") {
+		t.Fatalf("a copy accepted as new at the end of the window was not remembered for a window of its own")
+	}
+}

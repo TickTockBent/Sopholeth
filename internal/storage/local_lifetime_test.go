@@ -144,3 +144,80 @@ func TestReadsDoNotExtendALifetime(t *testing.T) {
 	clock.Store(acceptedAt.Add(lifetime).UnixNano())
 	expectGone(t, store, "key", "at accept time plus TTL, after reads every minute")
 }
+
+// TestExpiryDoesNotDependOnPayloadContent: "Nodes store and replicate values
+// as opaque bytes. They do not interpret values" (docs/core-principles.md,
+// and #183's "expiry decisions do not interpret application payload
+// meaning"). Values of one length and very different content, written at
+// the same instant with the same TTL, are charged the same capacity, are
+// all served until the same instant, are all gone at it, and are all
+// removed by the same sweep. internal/cluster has the replication half
+// (TestReplicationDoesNotDependOnPayloadContent).
+func TestExpiryDoesNotDependOnPayloadContent(t *testing.T) {
+	const (
+		lifetime     = 5 * time.Minute
+		payloadBytes = 96
+	)
+	// Keys of one length too, so each entry is charged the same.
+	payloads := map[string][]byte{
+		"payload-0": []byte("an ordinary sentence of text, nothing more"),
+		"payload-1": []byte(`{"ttl":1,"ttl_seconds":0,"expires_at":"1970-01-01T00:00:00Z","delete":true}`),
+		"payload-2": []byte(`<!doctype html><meta http-equiv="refresh" content="0"><b>markup</b>`),
+		"payload-3": {}, // NUL bytes throughout, once padded
+		"payload-4": []byte(`{"type":"PUT","key":"payload-0","ttl":86400,"hops":8,"message_id":"m"}`),
+		"payload-5": []byte("payload-0\r\nX-TTL: 86400\r\nttl=0&expire=now"),
+	}
+	store := newMemoryStoreWithoutWorker(0)
+	defer store.Close()
+	acceptedAt := time.Unix(1_700_000_000, 0)
+	currentTime := acceptedAt
+	store.now = func() time.Time { return currentTime }
+
+	var chargedPerEntry int64
+	for key, content := range payloads {
+		if len(content) > payloadBytes {
+			t.Fatalf("%s is %d bytes, over the common length %d", key, len(content), payloadBytes)
+		}
+		payloads[key] = append(content, make([]byte, payloadBytes-len(content))...)
+		bytesBefore := store.currentBytes
+		if err := store.Put(key, payloads[key], lifetime); err != nil {
+			t.Fatalf("Put %s: %v", key, err)
+		}
+		charged := store.currentBytes - bytesBefore
+		if chargedPerEntry == 0 {
+			chargedPerEntry = charged
+		}
+		if charged != chargedPerEntry {
+			t.Errorf("%s was charged %d bytes of capacity, another value of the same length %d", key, charged, chargedPerEntry)
+		}
+	}
+
+	currentTime = acceptedAt.Add(lifetime - time.Nanosecond)
+	for key, value := range payloads {
+		held, heldSince, heldLifetime, found := store.GetWithMetadata(key)
+		if !found || !bytes.Equal(held, value) {
+			t.Errorf("%s is not served one nanosecond before the common deadline (found %t, %d bytes)", key, found, len(held))
+		}
+		if heldLifetime != lifetime || !heldSince.Equal(acceptedAt) {
+			t.Errorf("%s is held for %v from %v, want %v from the common accept time %v", key, heldLifetime, heldSince, lifetime, acceptedAt)
+		}
+	}
+	if listed := store.ScanPage("", "", 0); len(listed) != len(payloads) {
+		t.Errorf("the listing has %d of %d keys one nanosecond before the common deadline: %v", len(listed), len(payloads), listed)
+	}
+	currentTime = acceptedAt.Add(lifetime)
+	for key := range payloads {
+		if _, found := store.Get(key); found {
+			t.Errorf("%s is still served at the common deadline", key)
+		}
+	}
+	if listed := store.ScanPage("", "", 0); len(listed) != 0 {
+		t.Errorf("the listing still has %v at the common deadline", listed)
+	}
+	if removed := store.sweepExpired(0); removed != len(payloads) {
+		t.Errorf("the sweep at the common deadline removed %d of %d entries; every value expires at the same instant whatever it holds", removed, len(payloads))
+	}
+	if store.currentBytes != 0 {
+		t.Errorf("the store still charges %d bytes after every entry expired and was swept", store.currentBytes)
+	}
+}
