@@ -71,7 +71,9 @@ therefore still counts, and a store of `N` MiB holds at most `N` × 4096
 entries however small they are. An overwrite replaces the old entry's count
 with the new one. Expired entries stop counting when the sweeper removes them,
 or sooner when a write that finds the store full reclaims them (up to 256 per
-write; #290 tracks the case where that is not enough).
+write). A write that is still refused with more expired entries left asks the
+sweeper to run at once instead of at its next 30-second tick, so a retry
+succeeds once the sweeper has caught up (#290).
 
 Capacity is not total process memory. Stream subscribers, connections, request
 buffers, and the Go runtime need memory on top of it, so keep the container

@@ -130,6 +130,15 @@
   262,144 entries, where before the number of empty-value entries was
   unbounded). Raise `NODE_MAX_STORAGE_MB` if the old entry count is wanted,
   and keep the container memory limit above it.
+- Wake the sweeper when a full-store write cannot reclaim enough (#290). A
+  write to a full store reclaims at most 256 expired entries itself, so a
+  large write against a store full of small expired entries was refused with
+  `507` until the sweeper's next 30-second tick. The refused write now asks
+  the sweeper to run at once when expired entries remain; it still returns
+  `507` and does not wait. The retry succeeds once the sweeper has caught up.
+  Any number of refused writes leave at most one sweep pending, the sweep
+  works in the same 256-entry batches as before, and a full store of live
+  entries never wakes the sweeper. No new setting.
 
 ### Replication
 
