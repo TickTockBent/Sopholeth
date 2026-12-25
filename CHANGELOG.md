@@ -746,6 +746,13 @@
     write does not receive it and does receive later writes. The router
     refuses `DELETE` and every TTL-extension-shaped request and leaves the
     value and its lifetime as the one `PUT` left them.
+- Do not repeat a refused WebSocket hello in the log (#183). When a hello
+  did not decode, the substrate logged the JSON decoder's own message, and
+  for a number that does not fit its field that message repeats the number
+  as sent, which can be as long as a frame. The `hello decode failed` line
+  now names the field and the type it should hold, and nothing the peer
+  chose. The connection is closed with `1003` as before. No stored value was
+  involved: a hello carries none.
 - Refuse peer messages with out-of-bounds identifiers or peer records, and
   PUTs without a message ID or key (#177). Key, value and TTL were already
   limited on peer writes; the rest of a message was limited only by the
