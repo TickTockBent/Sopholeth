@@ -120,8 +120,9 @@ Capacity is not total process memory. Stream subscribers, connections, request
 buffers, and the Go runtime need memory on top of it, so keep the container
 limit well above the capacity setting and plan from measured workloads. All
 stored writes share key/value caps and TTL clamping, including HTTP and
-WebSocket gossip. Broader peer-message validation and resource accounting
-remain tracked in #177/#178.
+WebSocket gossip. Peer messages are also bounded in their identifiers and
+peer records; see the [API reference](api.md#node-endpoints). The number of
+peer records a node keeps is not bounded.
 
 ## Operations
 

@@ -977,6 +977,10 @@ func (s *HTTPServer) gossipHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
 			return
 		}
+		if errors.Is(err, cluster.ErrMalformedMessage) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		http.Error(w, fmt.Sprintf("Gossip error: %v", err), http.StatusInternalServerError)
 		return
 	}

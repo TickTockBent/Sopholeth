@@ -327,3 +327,109 @@ func TestGossipBodyLimitFollowsConfiguredValueLimit(t *testing.T) {
 		})
 	}
 }
+
+// TestMalformedGossipMessagesAreRefused covers #177: a peer message with an
+// identifier or peer record longer than the node's limits allow, or a PUT
+// without a message ID or a key, was handled like any other. Each is now
+// answered 400 and leaves no trace.
+func TestMalformedGossipMessagesAreRefused(t *testing.T) {
+	limits := cluster.DefaultWriteLimits()
+	harness := newGossipIngressHarness(t, limits)
+	overlongMessageID := strings.Repeat("m", limits.MaxMessageIDBytes()+1)
+	overlongNodeID := strings.Repeat("n", cluster.GossipEnvelopeBytes+1)
+
+	for _, testCase := range []struct {
+		name    string
+		message gossip.SimpleMessage
+	}{
+		{"PUT without a message ID", gossip.SimpleMessage{Type: "PUT", From: ingressSenderID, Key: "no-message-id", Data: []byte("value"), TTL: 300}},
+		{"PUT with an overlong message ID", gossip.SimpleMessage{Type: "PUT", From: ingressSenderID, Key: "overlong-message-id", Data: []byte("value"), TTL: 300, MessageID: overlongMessageID}},
+		{"PUT without a key", gossip.SimpleMessage{Type: "PUT", From: ingressSenderID, Data: []byte("value"), TTL: 300, MessageID: "put-without-key"}},
+		{"PUT from an overlong node ID", gossip.SimpleMessage{Type: "PUT", From: overlongNodeID, Key: "overlong-from", Data: []byte("value"), TTL: 300, MessageID: "put-overlong-from"}},
+		{"PUT to an overlong node ID", gossip.SimpleMessage{Type: "PUT", From: ingressSenderID, To: overlongNodeID, Key: "overlong-to", Data: []byte("value"), TTL: 300, MessageID: "put-overlong-to"}},
+		{"ACK with an overlong message ID", gossip.SimpleMessage{Type: "ACK", From: ingressSenderID, Key: "ack-overlong", MessageID: overlongMessageID}},
+		{"PONG with an overlong in_reply_to", gossip.SimpleMessage{Type: "PONG", From: ingressSenderID, MessageID: "pong-overlong-reply", InReplyTo: overlongMessageID}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			response := harness.postMessage(t, testCase.message)
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("status %d, want 400: %s", response.Code, truncateForLog(response.Body.String()))
+			}
+			if strings.Contains(response.Body.String(), "value") {
+				t.Errorf("refusal echoes the value: %s", truncateForLog(response.Body.String()))
+			}
+			harness.expectNoTrace(t, testCase.message.Key, testCase.message.MessageID)
+		})
+	}
+
+	t.Run("SYNC with an overlong peer record", func(t *testing.T) {
+		for _, peerRecord := range []gossip.SimpleNodeInfo{
+			{ID: "overlong-address", Address: strings.Repeat("a", cluster.GossipEnvelopeBytes), HTTPPort: 8080},
+			{ID: "overlong-enclave", Address: "127.0.0.1", HTTPPort: 8080, Enclave: strings.Repeat("e", cluster.GossipEnvelopeBytes)},
+			{ID: "overlong-origin", HTTPOrigin: "http://" + strings.Repeat("o", cluster.GossipEnvelopeBytes) + ":8080"},
+		} {
+			advertised := peerRecord
+			response := harness.postMessage(t, gossip.SimpleMessage{Type: "SYNC", From: ingressSenderID, MessageID: gossip.NewMessageID(), NodeInfo: &advertised})
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("%s: status %d, want 400: %s", peerRecord.ID, response.Code, truncateForLog(response.Body.String()))
+			}
+		}
+		if peers := len(harness.server.clusterNode.Topology()); peers != ingressPeerCount {
+			t.Fatalf("a refused SYNC changed the peer table: %d peers, want %d", peers, ingressPeerCount)
+		}
+	})
+
+	// The bounds admit what nodes send, including the IDs older nodes built
+	// from the key and a nanosecond clock.
+	t.Run("legacy message ID for a key at the limit is accepted", func(t *testing.T) {
+		key := strings.Repeat("k", limits.MaxKeyBytes)
+		messageID := fmt.Sprintf("%s-%d", key, time.Now().UnixNano())
+		response := harness.postMessage(t, gossip.SimpleMessage{Type: "PUT", From: ingressSenderID, Key: key, Data: []byte("value"), TTL: 300, MessageID: messageID})
+		if response.Code != http.StatusOK {
+			t.Fatalf("status %d, want 200: %s", response.Code, response.Body.String())
+		}
+		harness.expectFullyHandled(t, key, messageID)
+	})
+}
+
+// TestUnknownGossipTypeDoesNoWork pins what a message of a type this build
+// does not know gets: a 200, and nothing stored, ACKed, forwarded or fanned
+// out. Whether it should be answered with an error instead is undecided.
+func TestUnknownGossipTypeDoesNoWork(t *testing.T) {
+	harness := newGossipIngressHarness(t, cluster.DefaultWriteLimits())
+	for _, messageType := range []string{"FUTURE_TYPE", "GET", ""} {
+		messageID := gossip.NewMessageID()
+		key := "unknown-type-" + messageID
+		response := harness.postMessage(t, gossip.SimpleMessage{Type: messageType, From: ingressSenderID, Key: key, Data: []byte("value"), TTL: 300, MessageID: messageID})
+		if response.Code != http.StatusOK {
+			t.Fatalf("type %q: status %d, want 200: %s", messageType, response.Code, response.Body.String())
+		}
+		harness.expectNoTrace(t, key, messageID)
+	}
+}
+
+// TestWSChildOverlongPeerRecordIsRefused: a WebSocket frame may be up to
+// 10 MiB, far more than an HTTP gossip body, and a child may send topology
+// frames. A SYNC whose peer record is over the envelope allowance must not
+// reach the peer table by that path either (#177).
+func TestWSChildOverlongPeerRecordIsRefused(t *testing.T) {
+	substrate, clusterNode, _, cleanup := newSubstrateTestServer(t)
+	defer cleanup()
+	child := attachRawChild(t, substrate, "ingress-child", "default")
+	defer child.Close(1000, "test done")
+
+	if err := child.SendGossip(&gossip.Message{
+		Type: gossip.MessageTypeSync, From: "ingress-child", Timestamp: time.Now(), MessageID: gossip.NewMessageID(),
+		NodeInfo: &gossip.Node{
+			ID: "overlong-record", Address: strings.Repeat("a", cluster.GossipEnvelopeBytes), HTTPPort: 8080, Enclave: "default",
+		},
+	}); err != nil {
+		t.Fatalf("send SYNC: %v", err)
+	}
+	sendFrameBarrier(t, child, clusterNode, "after-overlong-record")
+	for _, peer := range clusterNode.Topology() {
+		if peer.ID == "overlong-record" {
+			t.Fatalf("a peer record of %d address bytes entered the peer table over WebSocket", len(peer.Address))
+		}
+	}
+}

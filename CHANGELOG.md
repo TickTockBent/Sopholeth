@@ -409,6 +409,30 @@
 
 ### Replication
 
+- Refuse peer messages with out-of-bounds identifiers or peer records, and
+  PUTs without a message ID or key (#177). Key, value and TTL were already
+  limited on peer writes; the rest of a message was limited only by the
+  transport, 10 MiB on either path. The dedup cache keeps up to 100,000
+  message IDs and the peer table keeps every advertised record, so both
+  could be made to hold far more than they were sized for. A node now
+  refuses, on HTTP gossip and on WebSocket frames in both directions:
+  - a `message_id` or `in_reply_to` longer than the key limit plus 64 bytes
+    (1088 by default). IDs from nodes older than #166, built from the key
+    and a clock, still fit;
+  - a PUT with no `message_id`. PUTs are deduplicated by ID, so the first
+    one without an ID was stored and the rest were dropped as its copies;
+  - a PUT with no `key`. It was stored and listed under an empty key that
+    the client API can neither write nor read;
+  - node IDs and an advertised peer record (`from`, `to`, and the strings in
+    `node_info`) that together exceed 8 KiB.
+
+  `/v1/gossip/message` answers `400`; a WebSocket frame is dropped and the
+  connection stays open. A refused message is not stored, acknowledged,
+  forwarded, sent to attached children or recorded as seen. This checks
+  shape and size only: any sender may still send, and an empty or unknown
+  `from` is handled as before. A message of an unknown type is still
+  answered `200` and ignored. No new setting or wire field. See
+  [node endpoints](docs/api.md#node-endpoints).
 - Resend a gossip message that was written to a dead pooled connection
   (CLO-864). A node keeps HTTP connections to its peers open between sends.
   When a peer, or the proxy in front of it, closed an idle connection and the

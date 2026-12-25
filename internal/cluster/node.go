@@ -441,7 +441,12 @@ func (cn *ClusterNode) GetWithMetadata(key string) ([]byte, time.Time, time.Dura
 	return cn.store.GetWithMetadata(key)
 }
 
+// HandleGossipMessage is the one entry for a message from a peer: the HTTP
+// gossip handler and both directions of a WebSocket attachment call it.
 func (cn *ClusterNode) HandleGossipMessage(msg *gossip.Message) error {
+	if err := cn.validateInboundMessage(msg); err != nil {
+		return err
+	}
 	// Route protocol messages to the protocol handler
 	switch msg.Type {
 	case gossip.MessageTypePing, gossip.MessageTypePong, gossip.MessageTypeSync, gossip.MessageTypeSyncRequest:

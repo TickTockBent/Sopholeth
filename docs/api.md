@@ -209,6 +209,23 @@ matching). Current nodes generate 32 lowercase hex characters
 (128 random bits); older nodes used other formats, and those IDs are still
 accepted.
 
+A node refuses a peer message that is malformed or out of bounds, whoever
+sent it:
+
+- a `message_id` or `in_reply_to` longer than the key limit plus 64 bytes
+  (1088 bytes by default, which covers the IDs older nodes built from the
+  key);
+- a PUT without a `message_id` or without a `key`;
+- node IDs and an advertised peer record (`from`, `to`, and the strings in
+  `node_info`) that together exceed 8 KiB.
+
+`/v1/gossip/message` answers these `400`, and a body over the
+[gossip body limit](configuration.md#storage-and-replication) `413`. The same
+message in a WebSocket frame is dropped and the connection stays open. A
+refused message is not stored, acknowledged, forwarded or sent to attached
+children. A message of a type the node does not know is ignored and answered
+`200`.
+
 A forwarded PUT carries `hops`, the number of times it has been forwarded,
 omitted when 0. Nodes forward a PUT only while `hops` is below 8 (see
 [duplicates and late copies](architecture.md#duplicates-and-late-copies)).
