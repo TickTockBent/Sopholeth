@@ -71,6 +71,10 @@
   not forward each other's writes (up to 10 replication peers) and peers
   have similar limits; peers that share one address share one allowance. See
   [peer gossip and bootstrap](docs/configuration.md#peer-gossip-and-bootstrap).
+- Test that an empty `/v1/keys` listing is `{"keys":[]}` (#177). The handler
+  already answered that way, but the only test decoded the body into a
+  slice, which reads `null` and `[]` alike. The new test compares the body,
+  with and without `limit` and `prefix`.
 - Size the `/v1/gossip/message` body limit from the value and key limits
   (#177). The path read up to the node's 10 MiB request ceiling whatever
   `NODE_MAX_VALUE_BYTES` was, so a body a hundred times larger than any
