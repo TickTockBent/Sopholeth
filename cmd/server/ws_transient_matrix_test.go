@@ -524,6 +524,55 @@ func TestWSSubstrateAtChildLimitTurnsSecondTransientAway(t *testing.T) {
 	}
 }
 
+// TestWSTransientWhoseOnlySeedIsFullFollowsItsGoodbye is the redirect doing
+// its job (CLO-886): a transient that knows one substrate, which is at
+// NODE_MAX_CHILDREN, is turned away with a goodbye that names another. It
+// dials that one in its next attach cycle, one backoff later, attaches and
+// receives writes there. The goodbye is the only way it can know of the
+// second substrate: it has one seed, no HTTP listener and no earlier welcome.
+func TestWSTransientWhoseOnlySeedIsFullFollowsItsGoodbye(t *testing.T) {
+	expectNoAttachmentGoroutinesAtEnd(t)
+	fullSubstrate := startMatrixNode(t, "onlyseed-full-substrate", nil,
+		tree.Options{Inbound: tree.InboundTrue, MaxChildren: 1})
+	otherSubstrate := startMatrixNode(t, "onlyseed-other-substrate", []string{fullSubstrate.seedAddress()},
+		tree.Options{Inbound: tree.InboundTrue, MaxChildren: tree.DefaultMaxChildren})
+	for _, substrate := range []*matrixNode{fullSubstrate, otherSubstrate} {
+		waitUntil(t, substrate.nodeID+" to list the other substrate", func() bool {
+			return len(substrate.clusterNode.Topology()) == 1
+		})
+	}
+
+	occupyingTransient := startMatrixTransient(t, "onlyseed-occupying-transient", nil, 0)
+	occupyingTransient.attachTo(t, fullSubstrate)
+
+	redirectedTransient := startMatrixTransient(t, "onlyseed-redirected-transient",
+		[]string{fullSubstrate.seedAddress()}, 0)
+	redirectedTransient.treeManager.StartAttach()
+	waitUntil(t, "the redirected transient to attach", func() bool { return redirectedTransient.parentID() != "" })
+	if got := redirectedTransient.parentID(); got != otherSubstrate.nodeID {
+		t.Fatalf("the redirected transient attached to %q, want %s, the substrate its full seed named", got, otherSubstrate.nodeID)
+	}
+	wantPorts := []int{fullSubstrate.httpPort, otherSubstrate.httpPort}
+	if gotPorts := redirectedTransient.dialer.attemptedPorts(); !slices.Equal(gotPorts, wantPorts) {
+		t.Fatalf("the redirected transient dialed ports %v, want its full seed once and then the substrate the goodbye named: %v",
+			gotPorts, wantPorts)
+	}
+	waitUntil(t, "the other substrate to register the redirected transient", func() bool {
+		return otherSubstrate.treeManager.HasChild(redirectedTransient.nodeID)
+	})
+	if got := fullSubstrate.treeManager.ChildCount(); got != 1 || !fullSubstrate.treeManager.HasChild(occupyingTransient.nodeID) {
+		t.Fatalf("the full substrate has %d children (occupying transient attached: %v), want only the occupying transient",
+			got, fullSubstrate.treeManager.HasChild(occupyingTransient.nodeID))
+	}
+
+	// Written after the attach, on the substrate that turned it away: the
+	// value crosses HTTP gossip to the new parent and comes down from there.
+	value := arbitraryBytes(43, 512)
+	putValue(t, fullSubstrate, "onlyseed-after-redirect", value)
+	waitForStoredValue(t, redirectedTransient.nodeID, redirectedTransient.clusterNode, "onlyseed-after-redirect", value)
+	requireNotAGossipPeer(t, redirectedTransient.nodeID, fullSubstrate, otherSubstrate)
+}
+
 // TestWSSubstrateStopWithTransientsAttached is the in-process half of the
 // shutdown row: a substrate is stopped, in main's shutdown order, with three
 // transients attached. Each transient is told goodbye and attaches to the
