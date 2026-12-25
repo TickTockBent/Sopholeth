@@ -44,10 +44,7 @@ func newSubstrateTestServerWithTree(t *testing.T, replicationFactor int, writeTi
 	t.Helper()
 	server, cn, tm, stopNode := newSubstrateHTTPServerWithTree(t, replicationFactor, writeTimeout, treeOptions)
 
-	outerMux := http.NewServeMux()
-	outerMux.HandleFunc("/v1/ws", server.wsHandler)
-	outerMux.Handle("/", server.Router())
-	srv := httptest.NewServer(outerMux)
+	srv := httptest.NewServer(server.httpHandler())
 
 	cleanup := func() {
 		srv.Close()
@@ -393,10 +390,7 @@ func TestWSRejectIfTransient(t *testing.T) {
 		securityMW:  securityMW,
 	}
 
-	outerMux := http.NewServeMux()
-	outerMux.HandleFunc("/v1/ws", server.wsHandler)
-	outerMux.Handle("/", server.Router())
-	srv := httptest.NewServer(outerMux)
+	srv := httptest.NewServer(server.httpHandler())
 	defer srv.Close()
 
 	u, _ := url.Parse(srv.URL)

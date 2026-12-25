@@ -65,16 +65,49 @@ func maxHeaderBytesFor(maxKeyBytes int) int {
 	return keysPerRequestLine*percentEncodedBytesPerKeyByte*maxKeyBytes + headerHeadroomBytes
 }
 
-// newHTTPServer returns the node's HTTP server: /v1/ws on the outer mux,
-// bypassing the data-plane middleware, and everything else on the router.
+// webSocketAttachPath is the one path served outside the router.
+const webSocketAttachPath = "/v1/ws"
+
+// httpHandler is the node's whole HTTP handler: /v1/ws beside the router,
+// and every other request on the router.
+//
+// /v1/ws bypasses the router's middleware (CORS headers, the rate limiter,
+// the body limit and the request timeout): the upgrade needs Hijack() and a
+// long-lived connection, which the timeout and body-limit wrappers fight. It
+// shares only the http.Server's own timeouts and header bound, and clears
+// both deadlines when it takes the connection over.
+//
+// The branch is on the request path exactly as sent. This used to be an
+// http.ServeMux, which cleans paths: a doubled slash or a dot segment was
+// answered 307 to the cleaned path before the router saw it, so
+// `PUT /v1/data//lead` sent a redirect-following client to write the key
+// `lead`. The router does no cleaning either (SkipClean, #91), so a path is
+// now served as given or refused, never rewritten (CLO-887).
+func (s *HTTPServer) httpHandler() http.Handler {
+	router := s.Router()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The request target "*" names no path. OPTIONS * never reaches a
+		// handler (net/http answers it); any other method is answered as
+		// http.ServeMux answered it.
+		if r.RequestURI == "*" {
+			if r.ProtoAtLeast(1, 1) {
+				w.Header().Set("Connection", "close")
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.URL.EscapedPath() == webSocketAttachPath {
+			s.wsHandler(w, r)
+			return
+		}
+		router.ServeHTTP(w, r)
+	})
+}
+
+// newHTTPServer returns the node's HTTP server around httpHandler.
 func (s *HTTPServer) newHTTPServer() *http.Server {
-	// http.NewServeMux longest-prefix match means /v1/ws is consumed here,
-	// "/" catches the rest.
-	outerMux := http.NewServeMux()
-	outerMux.HandleFunc("/v1/ws", s.wsHandler)
-	outerMux.Handle("/", s.Router())
 	return &http.Server{
-		Handler:           outerMux,
+		Handler:           s.httpHandler(),
 		ReadHeaderTimeout: durationOr(s.readHeaderTimeout, defaultReadHeaderTimeout),
 		ReadTimeout:       durationOr(s.requestReadTimeout, defaultRequestReadTimeout),
 		// The write deadline starts when the headers have been read, so it

@@ -43,6 +43,34 @@
 
 ### HTTP ingress
 
+- Never redirect a request to a cleaned path (CLO-887). The node's router
+  has not cleaned paths since #91, but the handler around it, which serves
+  `/v1/ws` beside the router, was an `http.ServeMux`, and that answered `307`
+  to the cleaned path for any path with a doubled slash or a dot segment.
+  `PUT /v1/data//lead` was answered `307` to `/v1/data/lead`, where a client
+  that followed the redirect wrote the key `lead`, which it had not asked
+  for. The handler now branches on the exact path `/v1/ws` and sends
+  everything else to the router as sent; `/v1/ws` skips and shares the same
+  wrappers as before. A path is served as given or refused, never rewritten:
+  - Under `/v1/data/`, everything after the prefix is the key as sent.
+    `/v1/data//lead`, `/v1/data/a//b`, `/v1/data/./x` and `/v1/data/../x`
+    answer `400` with the key rule's text for a key with a `/` (#171), as
+    `/v1/data/lead/` already did. `/v1/data/.` and `/v1/data/..` are the keys
+    `.` and `..`: a PUT answers `400` with the rule's text and a GET or HEAD
+    answers `404`, as the `%2E` spellings already did. `soph put .` now
+    reports a refused key and `soph get .` reports not found, instead of
+    `node returned HTTP 307`.
+  - Anywhere else, an uncleaned path is an unknown path and answers `404`
+    instead of `307`: `//v1/data/x`, `/v1//data/x`, `/v1//health`,
+    `//v1/health`, `/v1/./status`, `/v1/../v1/health`, `/v1//keys`,
+    `/v1/gossip//message`, `/v1//ws`, `/v1/./ws`, `//` and `/./`, for every
+    method. A trailing slash (`/v1/health/`, `/v1/ws/`) already answered
+    `404`.
+  - `/v1/ws` is matched on the path exactly as sent, so the percent-encoded
+    spelling `/v1/%77s`, which reached the WebSocket handler, answers `404`.
+  - Clean paths answer as before on every route, and a request target of `*`
+    still answers `400`.
+
 - Add `NODE_OPERATOR_ADDR`, a separate listener for `/v1/metrics` and
   `/v1/status` (#222). A node served both on its one HTTP port, next to the
   data API, so what a directly reachable node revealed (the whole Prometheus

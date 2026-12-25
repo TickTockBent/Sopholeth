@@ -40,7 +40,7 @@ peer writes. Oversized writes are rejected before storage or replication.
 | --- | --- |
 | `201 Created` | Stored locally; the node observed enough distinct peers report a stored copy to meet the quorum it fixed when the write started. |
 | `202 Accepted` | Stored locally; quorum was not confirmed before the write timeout, or before the request ended. |
-| `400 Bad Request` | The key breaks the key rule above. Nothing is stored. A path with a doubled slash or an unencoded `.` or `..` segment is redirected (`307`) to the cleaned path instead, as for any URL on the node; nothing is stored then either. |
+| `400 Bad Request` | The key breaks the key rule above. Nothing is stored. The node does not clean paths and never redirects: everything after `/v1/data/` is the key as sent, so a doubled slash (`/v1/data//lead`) or a dot segment followed by more path (`/v1/data/./x`) is a key with a `/`, and `/v1/data/.` and `/v1/data/..` are the keys `.` and `..`. |
 | `413 Request Entity Too Large` | The value, key, or ingress request body exceeds its configured limit. |
 | `507 Insufficient Storage` | The local storage capacity limit prevented the write. Capacity counts key bytes, value bytes, and a fixed per-entry overhead; see [configuration](configuration.md). |
 

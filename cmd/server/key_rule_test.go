@@ -28,29 +28,42 @@ import (
 // listings and the stream. cluster.CheckKey is the rule; docs/api.md states
 // it.
 
-// rawDataRequest sends method for /v1/data/<requestTargetSegment> exactly as
-// given, with no client-side URL parsing, cleaning or escaping, and returns
-// the status, the Location header and the trimmed body.
-func rawDataRequest(t *testing.T, node *routerNode, method, requestTargetSegment string, body []byte) (int, string, string) {
+// rawRequest sends one request with requestTarget as its request line target,
+// byte for byte: no client-side URL parsing, cleaning or escaping. It returns
+// the status, the response headers and the trimmed body. With readBody false
+// the body is left unread, for a response that never ends (/v1/stream).
+func rawRequest(t *testing.T, hostPort, method, requestTarget string, body []byte, readBody bool) (int, http.Header, string) {
 	t.Helper()
-	connection, err := net.Dial("tcp", node.hostPort)
+	connection, err := net.Dial("tcp", hostPort)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
 	defer connection.Close()
 	_ = connection.SetDeadline(time.Now().Add(30 * time.Second))
-	request := fmt.Sprintf("%s /v1/data/%s HTTP/1.1\r\nHost: %s\r\nX-TTL: 600\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-		method, requestTargetSegment, node.hostPort, len(body))
+	request := fmt.Sprintf("%s %s HTTP/1.1\r\nHost: %s\r\nX-TTL: 600\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+		method, requestTarget, hostPort, len(body))
 	if _, err := connection.Write(append([]byte(request), body...)); err != nil {
 		t.Fatalf("write request: %v", err)
 	}
 	response, err := http.ReadResponse(bufio.NewReader(connection), &http.Request{Method: method})
 	if err != nil {
-		t.Fatalf("%s /v1/data/%s: read response: %v", method, truncateForLog(requestTargetSegment), err)
+		t.Fatalf("%s %s: read response: %v", method, truncateForLog(requestTarget), err)
 	}
 	defer response.Body.Close()
+	if !readBody {
+		return response.StatusCode, response.Header, ""
+	}
 	responseBody, _ := io.ReadAll(response.Body)
-	return response.StatusCode, response.Header.Get("Location"), strings.TrimSpace(string(responseBody))
+	return response.StatusCode, response.Header, strings.TrimSpace(string(responseBody))
+}
+
+// rawDataRequest sends method for /v1/data/<requestTargetSegment> exactly as
+// given (see rawRequest), and returns the status, the Location header and
+// the trimmed body.
+func rawDataRequest(t *testing.T, node *routerNode, method, requestTargetSegment string, body []byte) (int, string, string) {
+	t.Helper()
+	status, header, responseBody := rawRequest(t, node.hostPort, method, "/v1/data/"+requestTargetSegment, body, true)
+	return status, header.Get("Location"), responseBody
 }
 
 // percentEncodeEveryByte writes every byte of key as %XX, so nothing between
@@ -118,7 +131,6 @@ func TestDataRouteKeyTable(t *testing.T) {
 		// must then return the value.
 		storedKey string
 		getStatus int
-		location  string
 	}{
 		{name: "plain ASCII", requestTargetSegment: "plain-key", putStatus: 201, storedKey: "plain-key", getStatus: 200},
 		{name: "colon and hyphen namespaces", requestTargetSegment: "project-x:task:42", putStatus: 201, storedKey: "project-x:task:42", getStatus: 200},
@@ -153,23 +165,31 @@ func TestDataRouteKeyTable(t *testing.T) {
 
 		// The route is /v1/data/{key}: one segment. A slash never routes,
 		// however it is written. A literal leading slash is a doubled slash
-		// in the path, which the outer http.ServeMux redirects to the
-		// cleaned path before the router sees it.
+		// in the path; it used to be redirected (307) to /v1/data/lead,
+		// where a client that followed wrote a key it had not asked for.
+		// Nothing cleans the path now, so it is refused like any other
+		// slash (CLO-887).
 		{name: "encoded slash in the middle", requestTargetSegment: "a%2Fb", putStatus: 400, putBody: slashKeyText, getStatus: 400},
 		{name: "literal slash in the middle", requestTargetSegment: "a/b", putStatus: 400, putBody: slashKeyText, getStatus: 400},
 		{name: "encoded leading slash", requestTargetSegment: "%2Flead", putStatus: 400, putBody: slashKeyText, getStatus: 400},
-		{name: "literal leading slash", requestTargetSegment: "/lead", putStatus: 307, getStatus: 307, location: "/v1/data/lead"},
+		{name: "literal leading slash", requestTargetSegment: "/lead", putStatus: 400, putBody: slashKeyText, getStatus: 400},
+		{name: "literal doubled slash in the middle", requestTargetSegment: "a//b", putStatus: 400, putBody: slashKeyText, getStatus: 400},
 		{name: "encoded trailing slash", requestTargetSegment: "trail%2F", putStatus: 400, putBody: slashKeyText, getStatus: 400},
 		{name: "literal trailing slash", requestTargetSegment: "trail/", putStatus: 400, putBody: slashKeyText, getStatus: 400},
 		{name: "only an encoded slash", requestTargetSegment: "%2F", putStatus: 400, putBody: slashKeyText, getStatus: 400},
 		{name: "empty", requestTargetSegment: "", putStatus: 400, putBody: emptyKeyText, getStatus: 400},
 
-		// Dot segments. Written as url.PathEscape, encodeURIComponent and
-		// curl write them, they are redirected away from the data route.
-		// Only the non-standard %2E spelling reached the handler, where
-		// before #171 it stored a key no standard client could then read.
-		{name: "dot", requestTargetSegment: ".", putStatus: 307, getStatus: 307, location: "/v1/data"},
-		{name: "dot dot", requestTargetSegment: "..", putStatus: 307, getStatus: 307, location: "/v1"},
+		// Dot segments. The node does not resolve them: a lone one reaches
+		// the handler as the key, where the write is refused and a read is
+		// an ordinary miss, whether it is written literally or as %2E; one
+		// followed by more path is a key with a slash. They used to be
+		// redirected (307) to the cleaned path, off the data route
+		// (CLO-887). Before #171 the %2E spelling stored a key no standard
+		// client could then read.
+		{name: "dot", requestTargetSegment: ".", putStatus: 400, putBody: dotSegmentText, getStatus: 404},
+		{name: "dot dot", requestTargetSegment: "..", putStatus: 400, putBody: dotSegmentText, getStatus: 404},
+		{name: "dot segment before a key", requestTargetSegment: "./x", putStatus: 400, putBody: slashKeyText, getStatus: 400},
+		{name: "dot dot segment before a key", requestTargetSegment: "../x", putStatus: 400, putBody: slashKeyText, getStatus: 400},
 		{name: "dot, percent-encoded", requestTargetSegment: "%2E", putStatus: 400, putBody: dotSegmentText, getStatus: 404},
 		{name: "dot dot, percent-encoded", requestTargetSegment: "%2E%2E", putStatus: 400, putBody: dotSegmentText, getStatus: 404},
 
@@ -190,8 +210,8 @@ func TestDataRouteKeyTable(t *testing.T) {
 			if candidate.putBody != "" && putBody != candidate.putBody {
 				t.Errorf("PUT: body %q, want %q", truncateForLog(putBody), candidate.putBody)
 			}
-			if putLocation != candidate.location {
-				t.Errorf("PUT: Location %q, want %q", putLocation, candidate.location)
+			if putLocation != "" {
+				t.Errorf("PUT: Location %q, want none: the node never redirects", putLocation)
 			}
 
 			var newKeys []string
@@ -215,8 +235,8 @@ func TestDataRouteKeyTable(t *testing.T) {
 			if getStatus != candidate.getStatus {
 				t.Errorf("GET: status %d (%s), want %d", getStatus, truncateForLog(getBody), candidate.getStatus)
 			}
-			if getLocation != candidate.location {
-				t.Errorf("GET: Location %q, want %q", getLocation, candidate.location)
+			if getLocation != "" {
+				t.Errorf("GET: Location %q, want none: the node never redirects", getLocation)
 			}
 			if candidate.getStatus == http.StatusOK && getBody != string(value) {
 				t.Errorf("GET: body %q, want the value written %q", truncateForLog(getBody), value)
@@ -242,11 +262,14 @@ var refusedKeys = []struct {
 }
 
 // TestRefusedKeysCannotRoundTrip is the evidence for each class the rule
-// refuses: none of these depends on the rule, and each shows a key that a
-// node could hold and a client could not then read under the same name.
+// refuses: each shows a key that a node could hold and a client could not
+// then read under the same name. The JSON subtest does not depend on the
+// rule. The dot segment subtest did until CLO-887: the node used to redirect
+// such a request off the data route itself, and now refuses the write by the
+// rule.
 func TestRefusedKeysCannotRoundTrip(t *testing.T) {
 	// The empty key and every spelling of a slash: see TestDataRouteKeyTable,
-	// where the route answers 400 or redirects before any handler runs.
+	// where the route answers 400 before any handler runs.
 
 	t.Run("JSON cannot carry invalid UTF-8", func(t *testing.T) {
 		for _, key := range []string{"bad\xffkey", "bad\xc3", "sur\xed\xa0\x80"} {
@@ -275,7 +298,11 @@ func TestRefusedKeysCannotRoundTrip(t *testing.T) {
 		}
 	})
 
-	t.Run("a dot segment sent by a standard client never reaches the data route", func(t *testing.T) {
+	// A client that sends a dot segment as it is (the soph client does)
+	// reaches the data route with it as the key. Clients and proxies that
+	// resolve dot segments first (curl by default, browsers, nginx) never
+	// send one, which is why the rule refuses these two keys.
+	t.Run("a dot segment sent by the soph client is refused and never redirected", func(t *testing.T) {
 		node := newRouterNode(t, "key-dot-segment", routerNodeOptions{replicationFactor: 1})
 		sophClient := client.New(node.httpServer.URL, nil)
 		for _, key := range []string{".", ".."} {
@@ -285,11 +312,17 @@ func TestRefusedKeysCannotRoundTrip(t *testing.T) {
 			requestContext, cancelRequest := context.WithTimeout(context.Background(), 10*time.Second)
 			result, err := sophClient.Put(requestContext, key, []byte("value"), 600)
 			cancelRequest()
-			if err == nil {
-				t.Errorf("soph client wrote key %q (%+v); the rule need not refuse it", key, result)
+			if !errors.Is(err, client.ErrBadKey) {
+				t.Errorf("soph client PUT of key %q: result %+v, error %v, want client.ErrBadKey", key, result, err)
 			}
 			if stored := listedKeys(t, node); len(stored) != 0 {
 				t.Errorf("a PUT for key %q stored %q", key, stored)
+			}
+			requestContext, cancelRequest = context.WithTimeout(context.Background(), 10*time.Second)
+			_, err = sophClient.Get(requestContext, key)
+			cancelRequest()
+			if !errors.Is(err, client.ErrNotFound) {
+				t.Errorf("soph client GET of key %q: error %v, want client.ErrNotFound", key, err)
 			}
 		}
 	})

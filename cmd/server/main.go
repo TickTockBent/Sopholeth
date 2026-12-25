@@ -695,8 +695,8 @@ func (s *HTTPServer) Router() *mux.Router {
 	r.HandleFunc("/v1/bootstrap", s.bootstrapHandler).Methods("POST", "OPTIONS")
 	// /v1/ws is intentionally NOT registered here. The WebSocket upgrade
 	// needs Hijack() and a long-lived connection, both of which fight the
-	// http.TimeoutHandler + MaxRequestSize wrappers above. It's wired
-	// directly on the outer mux in newHTTPServer.
+	// http.TimeoutHandler + MaxRequestSize wrappers above. It's served
+	// beside this router by httpHandler.
 
 	r.NotFoundHandler = http.HandlerFunc(s.notFoundHandler)
 
