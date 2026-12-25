@@ -431,6 +431,38 @@
     reports `1006`.
   - `/v1/ws` built a new `websocket.Upgrader` for every upgrade request.
     Handlers without an origin check now share one, with the same settings.
+- Test transient participation across several substrates (#147). The suite
+  had one substrate at a time and bare sockets as children. New tests run
+  real cluster nodes and tree managers, meshed over HTTP gossip in one
+  process, with a transient that has no HTTP listener, so a value in its
+  store came down its attachment:
+  - A write accepted by a substrate the transient is not attached to reaches
+    it through its parent, as does a write on the parent and a write by a
+    transient on another substrate. Values are arbitrary bytes and arrive
+    byte for byte.
+  - The parent connection is reset at the TCP level, or goes silent without
+    closing, through a proxy the test controls. The transient notices (at
+    once for a reset, by the heartbeat for silence), attaches to another
+    substrate and receives later writes. A write made while it was detached
+    is not delivered afterwards, although the new parent holds it.
+  - With a first seed that refuses connections and a second that takes no
+    children (not a substrate, or at `NODE_MAX_CHILDREN`), the transient
+    attaches to the third after one dial of each.
+  - A substrate at `NODE_MAX_CHILDREN=1` answers a second hello with a
+    goodbye naming the other substrate and closes with 1000; the attached
+    child is undisturbed.
+  - A substrate stopped with children attached says goodbye, and transients
+    that knew no other substrate attach to the one the goodbye names. Checked
+    in process, with the goroutine leak check, and with node processes under
+    SIGTERM.
+  - An MCP node started with `NODE_PEERS` attaches to a substrate, falls back
+    past a dead seed and a seed that takes no children, or stays on HTTP
+    gossip when no seed takes children, and each time returns a value
+    written on a peer through `retrieve` over stdio.
+
+  Tests only. One gap is recorded as a skipped test: a transient turned away
+  at a full substrate does not dial the alternatives in that goodbye. It
+  reaches another substrate only through its own seeds or an earlier welcome.
 
 ### Storage
 
