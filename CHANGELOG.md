@@ -94,6 +94,23 @@
   already answered that way, but the only test decoded the body into a
   slice, which reads `null` and `[]` alike. The new test compares the body,
   with and without `limit` and `prefix`.
+- Refuse at startup value and key limits whose writes cannot be replicated
+  (#214). `NODE_MAX_VALUE_BYTES` could be raised up to the 10 MiB request
+  ceiling, and a client value travels raw while every replication path
+  carries it as base64 in a gossip message, a third larger. With an 8 MiB
+  cap a node stored an 8 MiB value and answered `202`, its peer answered
+  `413` to the 11.2 MB gossip body, and an attached WebSocket child dropped
+  the connection, so the value existed on one node only. The node now checks
+  that the largest gossip message its limits admit, plus the 256-byte
+  WebSocket envelope, fits the fixed 10 MiB ceiling on HTTP request bodies
+  and WebSocket messages, and otherwise stops with `Invalid write limits`,
+  naming both settings and the largest value limit that fits. With the
+  default 1 KiB keys that is 7,848,480 bytes (about 7.48 MiB). Nothing is
+  clamped and there is no new setting. The defaults and any cap up to that
+  figure behave as before; tests write an at-cap value through the
+  production router at the default cap and at 7,848,480 bytes and read it
+  back from a peer (HTTP gossip) and a WebSocket child. See
+  [storage and replication](docs/configuration.md#storage-and-replication).
 - Size the `/v1/gossip/message` body limit from the value and key limits
   (#177). The path read up to the node's 10 MiB request ceiling whatever
   `NODE_MAX_VALUE_BYTES` was, so a body a hundred times larger than any

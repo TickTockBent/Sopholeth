@@ -249,6 +249,11 @@ func main() {
 	if err := clusterNode.SetWriteLimits(limits); err != nil {
 		log.Fatalf("Invalid write limits: %v", err)
 	}
+	// A value the client path accepts must fit every path that replicates
+	// it (#214). See checkWriteLimitsFitTransports.
+	if err := checkWriteLimitsFitTransports(clusterNode.WriteLimits(), maxRequestBodyBytes); err != nil {
+		log.Fatalf("Invalid write limits: %v", err)
+	}
 	if err := clusterNode.SetStreamSubscriberLimit(streamSubscribers); err != nil {
 		log.Fatalf("NODE_STREAM_SUBSCRIBERS: %v", err)
 	}
@@ -363,11 +368,9 @@ func main() {
 			GlobalRate:     globalRateLimit,
 			GlobalBurst:    globalRateLimit * 2,
 		},
-		PeerRate:  peerRateLimit,
-		PeerBurst: peerRateLimit * 2,
-		// One bound for both planes: an HTTP request body and a WebSocket
-		// frame are capped at the same size (#154).
-		MaxRequestSize: ws.MaxFrameBytes,
+		PeerRate:       peerRateLimit,
+		PeerBurst:      peerRateLimit * 2,
+		MaxRequestSize: maxRequestBodyBytes,
 		TrustedProxies: trustedProxies,
 	})
 	server.securityMW = securityMW

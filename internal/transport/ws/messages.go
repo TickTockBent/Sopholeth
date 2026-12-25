@@ -35,6 +35,13 @@ const (
 	AttachmentTypeGoodbye      AttachmentType = "goodbye"
 )
 
+// EnvelopeOverheadBytes bounds what the AttachmentMessage envelope adds to
+// its payload in one WebSocket message: the JSON around it, the type name
+// and the hex HMAC signature (about 110 bytes with the longest type name).
+// A payload of at most MaxFrameBytes - EnvelopeOverheadBytes always fits a
+// frame; the node checks its write limits against that at startup (#214).
+const EnvelopeOverheadBytes = 256
+
 // AttachmentMessage is the on-wire envelope. Payload is preserved as raw
 // JSON bytes so the receiver verifies the HMAC against the exact bytes the
 // sender signed — re-marshaling on either side risks key-ordering drift.
