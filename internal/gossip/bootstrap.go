@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -15,6 +16,12 @@ import (
 // bootstrapTimeout bounds one bootstrap request regardless of the caller's
 // client timeout.
 const bootstrapTimeout = 5 * time.Second
+
+// maxBootstrapResponseBytes is the most a joining node reads of one seed's
+// bootstrap response, the same 10 MiB ceiling the node puts on a request
+// body. It holds tens of thousands of peer records; a longer response is an
+// error and none of it is used.
+const maxBootstrapResponseBytes = 10 * 1024 * 1024
 
 // newBootstrapClient verifies client with endpoint.Client and applies the
 // bootstrap timeout. Call it at configuration time only (see #285).
@@ -148,15 +155,21 @@ func (p *Protocol) sendBootstrapRequest(ctx context.Context, seedAddr string, re
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("bootstrap rejected with status: %d", resp.StatusCode)
 	}
 
+	// One byte past the limit tells a response at the limit from one over it.
+	boundedBody := &io.LimitedReader{R: resp.Body, N: maxBootstrapResponseBytes + 1}
 	var bootstrapResp BootstrapResponse
-	if err := json.NewDecoder(resp.Body).Decode(&bootstrapResp); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
+	decodeErr := json.NewDecoder(boundedBody).Decode(&bootstrapResp)
+	if boundedBody.N == 0 {
+		return nil, fmt.Errorf("bootstrap response exceeds %d bytes", maxBootstrapResponseBytes)
+	}
+	if decodeErr != nil {
+		return nil, fmt.Errorf("failed to decode response: %w", decodeErr)
 	}
 
 	if !bootstrapResp.Success {

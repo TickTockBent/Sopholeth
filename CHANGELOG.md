@@ -464,6 +464,18 @@
   `from` is handled as before. A message of an unknown type is still
   answered `200` and ignored. No new setting or wire field. See
   [node endpoints](docs/api.md#node-endpoints).
+- Read a peer's response before closing it, within bounds (#177).
+  - A gossip send closed the peer's response body unread. Go's HTTP client
+    keeps an HTTP/1.1 connection for reuse only when the body was read to
+    its end; for a body closed unread it reads the rest itself for at most
+    50 ms. So a send whose response body arrived a little after its headers
+    cost the connection, and the next message to that peer dialled (and over
+    TLS, handshook) again. Sends and bootstrap requests now read up to
+    4 KiB of the response before closing it, so reuse no longer depends on
+    that timing. A longer body is closed unread as before.
+  - A joining node decoded a seed's bootstrap response however long it was.
+    It now reads at most 10 MiB, the node's request-body ceiling, and treats
+    a longer response as a failed seed without using any of it.
 - Resend a gossip message that was written to a dead pooled connection
   (CLO-864). A node keeps HTTP connections to its peers open between sends.
   When a peer, or the proxy in front of it, closed an idle connection and the
