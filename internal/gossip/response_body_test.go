@@ -135,6 +135,10 @@ func TestBootstrapResponseIsBounded(t *testing.T) {
 		}
 	})
 	protocol := NewProtocol(&Node{ID: "joiner", Address: "127.0.0.1", HTTPPort: 8081, Enclave: "default"}, 3, "")
+	// This test is about the size bound, not the bootstrap timeout. Reading
+	// 10 MiB under the race detector on a busy machine can take longer than
+	// the production timeout, which would end the read before the bound.
+	protocol.bootstrapClient.Timeout = 2 * time.Minute
 
 	_, err := protocol.sendBootstrapRequest(context.Background(), fmt.Sprintf("%s:%d", seed.Address, seed.HTTPPort), &BootstrapRequest{
 		NodeID: "joiner", Address: "127.0.0.1", HTTPPort: 8081, Enclave: "default",
