@@ -157,7 +157,7 @@ func TestSweepExpiredBatchCap(t *testing.T) {
 
 // TestSweepFreesCapacityImmediately is the #162 regression test.
 func TestSweepFreesCapacityImmediately(t *testing.T) {
-	store := newTestStore(10) // 10 bytes
+	store := newTestStore(capacityFor(10, "a", "b")) // two entries, 10 value bytes
 	defer store.Close()
 
 	now := time.Unix(1000000000, 0)
@@ -186,7 +186,7 @@ func TestSweepFreesCapacityImmediately(t *testing.T) {
 // when capacity is exceeded, Put automatically reclaims expired entries without
 // needing an external sweep call or 30s tick.
 func TestPutReclaimsExpiredOnCapacityExceeded(t *testing.T) {
-	store := newTestStore(10) // 10 bytes
+	store := newTestStore(capacityFor(10, "a", "b")) // two entries, 10 value bytes
 	defer store.Close()
 
 	now := time.Unix(1000000000, 0)
@@ -211,15 +211,19 @@ func TestPutReclaimsExpiredOnCapacityExceeded(t *testing.T) {
 // TestPutReclaimBounded verifies that Put only reclaims up to DefaultSweepBatch
 // entries and stops early once the write fits (#162, #220).
 func TestPutReclaimBounded(t *testing.T) {
-	store := newTestStore(100) // 100 bytes
+	initialKeys := make([]string, 10)
+	for i := range initialKeys {
+		initialKeys[i] = string(rune('a' + i))
+	}
+	store := newTestStore(capacityFor(100, initialKeys...)) // ten entries, 100 value bytes
 	defer store.Close()
 
 	now := time.Unix(1000000000, 0)
 	store.now = func() time.Time { return now }
 
-	// Write 10 keys of 10 bytes each = 100 bytes (full capacity)
-	for i := 0; i < 10; i++ {
-		if err := store.Put(string(rune('a'+i)), []byte("0123456789"), time.Second); err != nil {
+	// Write 10 keys of 10 bytes each = 100 value bytes (full capacity)
+	for _, initialKey := range initialKeys {
+		if err := store.Put(initialKey, []byte("0123456789"), time.Second); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -227,7 +231,8 @@ func TestPutReclaimBounded(t *testing.T) {
 	// Advance time past expiry
 	now = now.Add(2 * time.Second)
 
-	// Writing 20 bytes should only pop 2 expired entries (20 bytes), not all 10 entries!
+	// Writing 20 bytes under a longer key needs more than one expired entry's
+	// charge and less than two, so it should pop 2 entries, not all 10.
 	if err := store.Put("newkey", []byte("01234567890123456789"), time.Minute); err != nil {
 		t.Fatalf("Put failed: %v", err)
 	}
@@ -246,7 +251,7 @@ func TestPutReclaimBounded(t *testing.T) {
 // is expired and popped during capacity reclamation.
 func TestPutOverwriteExpiredSelfEviction(t *testing.T) {
 	t.Run("self-evicted key fails cleanly if prospective size > maxBytes", func(t *testing.T) {
-		store := newTestStore(10)
+		store := newTestStore(capacityFor(10, "k1"))
 		defer store.Close()
 
 		now := time.Unix(1000000, 0)
@@ -257,7 +262,7 @@ func TestPutOverwriteExpiredSelfEviction(t *testing.T) {
 		}
 		now = now.Add(2 * time.Second)
 
-		// Overwrite k1 with 15 bytes (> 10 maxBytes)
+		// Overwrite k1 with 15 bytes (> the 10 value bytes the cap leaves)
 		err := store.Put("k1", []byte("012345678901234"), time.Minute)
 		if err != ErrStoreFull {
 			t.Fatalf("expected ErrStoreFull, got %v", err)
@@ -277,7 +282,7 @@ func TestPutOverwriteExpiredSelfEviction(t *testing.T) {
 	})
 
 	t.Run("self-evicted key re-inserted cleanly when second key popped", func(t *testing.T) {
-		store := newTestStore(10)
+		store := newTestStore(capacityFor(10, "k1", "k2"))
 		defer store.Close()
 
 		now := time.Unix(1000000, 0)
@@ -299,7 +304,7 @@ func TestPutOverwriteExpiredSelfEviction(t *testing.T) {
 		entry := store.data["k1"]
 		store.mutex.RUnlock()
 
-		if curBytes != 8 || dataLen != 1 || entry == nil || entry.heapIndex != 0 {
+		if curBytes != entryCharge("k1", 8) || dataLen != 1 || entry == nil || entry.heapIndex != 0 {
 			t.Fatalf("unexpected state: curBytes=%d dataLen=%d entry=%v", curBytes, dataLen, entry)
 		}
 	})

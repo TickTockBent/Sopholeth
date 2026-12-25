@@ -45,7 +45,7 @@ peer override.
 | `NODE_MAX_VALUE_BYTES` | `102400` | Maximum decoded value size (100 KiB); larger writes return `413`. |
 | `NODE_MAX_KEY_BYTES` | `1024` | Maximum decoded key size in bytes (1 KiB); longer write keys return `413`. |
 | `NODE_WRITE_TIMEOUT` | `5` | Quorum wait in seconds; expiration normally produces `202`. |
-| `NODE_MAX_STORAGE_MB` | `0` | Payload capacity in MiB; `0` is unlimited. Full stores reject writes with `507`. |
+| `NODE_MAX_STORAGE_MB` | `0` | Store capacity in MiB, counting each entry's key bytes, value bytes, and a fixed 256 bytes; `0` is unlimited. Full stores reject writes with `507`. |
 
 Size limits must be positive. Maximum TTL must be at least the effective
 minimum and at most 2147483647 seconds (the gossip wire format's ceiling);
@@ -63,11 +63,22 @@ The node also retains a 10 MiB envelope ceiling on HTTP request bodies and on
 inbound WebSocket messages (#154); raising value caps into that range needs
 additional transport work (#214).
 
-Capacity counts payload bytes, not total process memory. Keys, entry metadata,
-connections, and runtime overhead require additional memory. Plan capacity
-from measured workloads. All stored writes share key/value caps and TTL
-clamping, including HTTP and WebSocket gossip. Broader peer-message validation
-and resource accounting remain tracked in #177/#178 and #217.
+Capacity counts, for every entry the store holds, its key bytes, its value
+bytes, and a fixed 256 bytes for the entry's own bookkeeping (#217). The 256
+is an estimate of what the store's entry, index, and expiry structures cost
+per entry; a test measures 200–241 bytes on 64-bit Linux. An empty value
+therefore still counts, and a store of `N` MiB holds at most `N` × 4096
+entries however small they are. An overwrite replaces the old entry's count
+with the new one. Expired entries stop counting when the sweeper removes them,
+or sooner when a write that finds the store full reclaims them (up to 256 per
+write; #290 tracks the case where that is not enough).
+
+Capacity is not total process memory. Stream subscribers, connections, request
+buffers, and the Go runtime need memory on top of it, so keep the container
+limit well above the capacity setting and plan from measured workloads. All
+stored writes share key/value caps and TTL clamping, including HTTP and
+WebSocket gossip. Broader peer-message validation and resource accounting
+remain tracked in #177/#178.
 
 ## Operations
 
@@ -135,7 +146,7 @@ home. The node no longer reads the legacy `NODE_CACHE_DIR` DNS cache.
 ## MCP defaults
 
 With `--mcp`, the default network is private, HTTP port is `0` (OS-assigned),
-payload capacity is 50 MiB, gossip metadata port is `0`, and log level is
+store capacity is 50 MiB, gossip metadata port is `0`, and log level is
 `warn`. Explicit environment values override these defaults. Logs go to
 stderr; stdout carries MCP messages.
 

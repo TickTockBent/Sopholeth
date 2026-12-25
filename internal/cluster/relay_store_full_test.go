@@ -19,20 +19,24 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"sopholeth/internal/gossip"
+	"sopholeth/internal/storage"
 )
 
 // Regression tests for #163: a relay whose store is full must still forward
 // gossip, must not ACK what it did not store, and must still deduplicate.
 
-// relayStoreCapacity is the full relay's store size. Each test fills it with
-// occupantKey, so any new key is refused with storage.ErrStoreFull while an
-// overwrite of occupantKey with an equal-sized value still fits.
+// relayStoreCapacity is the full relay's store size: exactly the capacity
+// charge of the occupant entry (key bytes, value bytes and the store's fixed
+// per-entry overhead). Each test fills it with occupantKey, so any new key is
+// refused with storage.ErrStoreFull while an overwrite of occupantKey with an
+// equal-sized value still fits.
 const (
-	relayStoreCapacity = 16
 	occupantKey        = "occupant"
+	occupantValueBytes = 16
+	relayStoreCapacity = int64(len(occupantKey) + occupantValueBytes + storage.EntryOverheadBytes)
 )
 
-var occupantValue = strings.Repeat("o", relayStoreCapacity)
+var occupantValue = strings.Repeat("o", occupantValueBytes)
 
 // recordingPeer is a fake gossip peer that records every message it receives
 // and answers 200. It never forwards, so every PUT it records came straight

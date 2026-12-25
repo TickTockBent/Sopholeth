@@ -10,6 +10,17 @@ func newTestStore(maxBytes int64) *MemoryStore {
 	return NewMemoryStore(maxBytes)
 }
 
+// capacityFor returns a capacity that holds one entry for each of keys plus
+// valueBytes of values in total. It lets a test state its cap in value bytes
+// while the store also charges key bytes and EntryOverheadBytes per entry.
+func capacityFor(valueBytes int, keys ...string) int64 {
+	capacity := int64(valueBytes)
+	for _, key := range keys {
+		capacity += entryCharge(key, 0)
+	}
+	return capacity
+}
+
 func TestPutAndGet(t *testing.T) {
 	store := newTestStore(0)
 	defer store.Close()
@@ -250,7 +261,7 @@ func TestGetStats(t *testing.T) {
 // --- Capacity limit tests ---
 
 func TestCapacityLimitRejectsWrite(t *testing.T) {
-	store := newTestStore(10) // 10 bytes max
+	store := newTestStore(capacityFor(10, "small")) // one entry, 10 value bytes
 	defer store.Close()
 
 	err := store.Put("small", []byte("12345"), 5*time.Second)
@@ -271,7 +282,7 @@ func TestCapacityLimitRejectsWrite(t *testing.T) {
 }
 
 func TestCapacityLimitOverwriteAllowed(t *testing.T) {
-	store := newTestStore(10)
+	store := newTestStore(capacityFor(10, "key"))
 	defer store.Close()
 
 	store.Put("key", []byte("12345"), 5*time.Second) // 5 bytes
@@ -289,7 +300,7 @@ func TestCapacityLimitOverwriteAllowed(t *testing.T) {
 }
 
 func TestCapacityLimitOverwriteTooLarge(t *testing.T) {
-	store := newTestStore(10)
+	store := newTestStore(capacityFor(10, "key"))
 	defer store.Close()
 
 	store.Put("key", []byte("12345"), 5*time.Second) // 5 bytes
@@ -320,7 +331,7 @@ func TestCapacityUnlimited(t *testing.T) {
 }
 
 func TestCapacityFreedAfterExpiration(t *testing.T) {
-	store := newTestStore(10)
+	store := newTestStore(capacityFor(10, "temp"))
 	defer store.Close()
 
 	store.Put("temp", []byte("1234567890"), 50*time.Millisecond) // fills capacity
@@ -337,7 +348,7 @@ func TestCapacityFreedAfterExpiration(t *testing.T) {
 }
 
 func TestCapacityTracksOverwrites(t *testing.T) {
-	store := newTestStore(20)
+	store := newTestStore(capacityFor(20, "a", "b"))
 	defer store.Close()
 
 	store.Put("a", []byte("1234567890"), 5*time.Second) // 10 bytes

@@ -29,7 +29,7 @@ peer writes. Oversized writes are rejected before storage or replication.
 | `201 Created` | Stored locally; the node observed enough distinct peers report a stored copy to meet the quorum it fixed when the write started. |
 | `202 Accepted` | Stored locally; quorum was not confirmed before the write timeout, or before the request ended. |
 | `413 Request Entity Too Large` | The value, key, or ingress request body exceeds its configured limit. |
-| `507 Insufficient Storage` | The local payload capacity limit prevented the write. |
+| `507 Insufficient Storage` | The local storage capacity limit prevented the write. Capacity counts key bytes, value bytes, and a fixed per-entry overhead; see [configuration](configuration.md). |
 
 Quorum is an acknowledgement threshold, not proof of global agreement. Each
 peer is counted once per write, and only peers in the node's own enclave peer
@@ -133,7 +133,7 @@ snapshot keeps the most recent writes and reports the rest in `omitted`; it
 never fails because of store contents. An entry over the event budget is
 omitted from snapshots and its live events are not sent. A full queue drops
 the subscriber; writes continue. Each network write has a five-second deadline. These bounds
-add memory overhead beyond the payload storage capacity setting.
+add memory overhead beyond the storage capacity setting.
 
 `NODE_STREAM=off` makes the endpoint return `404`. The connection limit
 returns `503` with `Retry-After: 5`. Normal request admission,
