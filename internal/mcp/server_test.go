@@ -524,7 +524,7 @@ func TestBatchRequests(t *testing.T) {
 	if rpcErrorOf(t, batchResponses[1])["code"] != float64(codeMethodNotFound) || batchResponses[1]["id"] != float64(2) {
 		t.Errorf("second response = %+v", batchResponses[1])
 	}
-	if rpcErrorOf(t, batchResponses[2])["code"] != float64(codeParseError) || batchResponses[2]["id"] != nil {
+	if rpcErrorOf(t, batchResponses[2])["code"] != float64(codeInvalidRequest) || batchResponses[2]["id"] != nil {
 		t.Errorf("third response = %+v", batchResponses[2])
 	}
 

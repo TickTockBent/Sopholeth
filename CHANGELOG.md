@@ -144,6 +144,31 @@
   walk may or may not appear. A listing with no keys is now always `[]`; an
   empty store used to give `null`. The unpaged `Scan` is removed from the
   store and the cluster node.
+- Cap the MCP requests in flight at 16 (CLO-849). The server started one
+  goroutine per input line with no limit, so a host that sent requests faster
+  than they finished could grow memory without bound, up to 10 MiB a line. It
+  now works on at most 16 lines at once and stops reading stdin until one
+  finishes; later messages wait in the pipe and none is refused. A batch is
+  one line and its elements still run one after another. When stdin closes
+  the server answers what it has read before it exits, and a cancelled
+  context ends the wait for a slot. The number is fixed; see
+  [MCP protocol](docs/api.md#mcp-protocol).
+- Tidy four MCP protocol edges (CLO-849).
+  - A JSON-RPC response object from the client (a `result` or `error` and no
+    `method`) gets no reply. It was answered with `-32601` "method not
+    found: ".
+  - JSON that is not an object, as a line or as a batch element, is an
+    invalid request (`-32600`, null `id`); it was a parse error (`-32700`).
+    So is an object with no `method`, or with a `method` that is not a
+    string, answered with the object's `id` when it has one. Text that is not
+    JSON is still `-32700`.
+  - `store` refuses a `key` that is not a string, `null` included, with a
+    tool error. It ignored such a key and stored the value under a generated
+    one. An absent or empty `key` still gets a generated key.
+  - `store` refuses a `ttl_seconds` with a fractional part (`600.7`) with a
+    tool error; it was truncated to `600`. `600.0` is still accepted. A
+    number too large for an integer (`1e300`) is now clamped to the maximum
+    TTL like any other large value; on amd64 it was stored with the minimum.
 - Test the `store` tool's `pending` result over JSON-RPC (#131). The suite
   called `tools/call` only on a single node, where every write is confirmed.
   A test now stores through a node whose one peer never acknowledges and
