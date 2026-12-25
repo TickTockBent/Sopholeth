@@ -218,6 +218,16 @@
     tool error; it was truncated to `600`. `600.0` is still accepted. A
     number too large for an integer (`1e300`) is now clamped to the maximum
     TTL like any other large value; on amd64 it was stored with the minimum.
+- Two MCP corrections (#177).
+  - `store` computed `expires_at` after the write returned, so a `pending`
+    result reported an expiry late by the whole `NODE_WRITE_TIMEOUT`. The
+    estimate is now taken when the write starts, which is when the node
+    stores the value, and matches what `retrieve` reports to within a
+    second.
+  - `notifications/initialized` sent with an `id` was answered with a
+    response that had neither a `result` nor an `error`. It now gets an
+    empty result, like `ping`. Without an `id` it is a notification and
+    still gets no reply.
 - Test the `store` tool's `pending` result over JSON-RPC (#131). The suite
   called `tools/call` only on a single node, where every write is confirmed.
   A test now stores through a node whose one peer never acknowledges and

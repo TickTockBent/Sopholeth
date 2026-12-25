@@ -259,8 +259,9 @@ minimum. A `ttl_seconds` that is not a number, or that has a fractional part
 not a string. An absent or empty `key` gets a generated one. A `null` `key` or
 `ttl_seconds` counts as not given.
 
-The store response's expiry is an estimate produced after the write completes.
-Use retrieve or exists for metadata from the actual stored entry.
+The store response's expiry is an estimate taken when the write starts, so
+it does not move with the time spent waiting for quorum. Use retrieve or
+exists for metadata from the actual stored entry.
 
 ### MCP protocol
 
@@ -288,6 +289,7 @@ found (`-32601`); clients of that revision then fall back to `initialize`.
 | Line or batch element is JSON but not an object | JSON-RPC error `-32600` with a null `id` |
 | Object with no `method` and no `result` or `error`, or a `method` that is not a string | JSON-RPC error `-32600` with the object's `id`, or null without one |
 | Response object (a `result` or `error`, no `method`) | No reply; the server sends the client no requests |
+| `notifications/initialized` sent with an `id` | Empty result; without an `id` it is a notification and gets no reply |
 | Line longer than 10 MiB | JSON-RPC error `-32600` with a null `id`; the line is discarded |
 
 One message may be at most 10 MiB (10,485,760 bytes), not counting the line

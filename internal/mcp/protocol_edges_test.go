@@ -249,3 +249,34 @@ func TestStoreTreatsNullTTLAsNotGiven(t *testing.T) {
 		t.Errorf("ttl_seconds with null = %v, want the default %v", withNullTTL["ttl_seconds"], withoutTTL["ttl_seconds"])
 	}
 }
+
+// TestInitializedSentAsRequestGetsAResult covers #177: a client that sent
+// notifications/initialized with an id got a response with neither a result
+// nor an error, which is not a JSON-RPC response.
+func TestInitializedSentAsRequestGetsAResult(t *testing.T) {
+	serverStream := openStream(t)
+	defer serverStream.close()
+
+	outputLine := serverStream.writeLineReadLine(`{"jsonrpc":"2.0","id":7,"method":"notifications/initialized"}`)
+	var response map[string]json.RawMessage
+	if err := json.Unmarshal(outputLine, &response); err != nil {
+		t.Fatalf("reply is not a JSON object: %s", outputLine)
+	}
+	if string(response["id"]) != "7" {
+		t.Errorf("id = %s, want 7", response["id"])
+	}
+	if _, hasError := response["error"]; hasError {
+		t.Errorf("reply carries an error: %s", outputLine)
+	}
+	if string(response["result"]) != "{}" {
+		t.Errorf("result = %s, want {}: %s", response["result"], outputLine)
+	}
+
+	// As a notification it still gets no reply: the next line read is the
+	// answer to the ping that follows it.
+	outputLine = serverStream.writeLineReadLine(`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" +
+		`{"jsonrpc":"2.0","id":8,"method":"ping"}`)
+	if err := json.Unmarshal(outputLine, &response); err != nil || string(response["id"]) != "8" {
+		t.Errorf("after a notification the next reply is %s, want the ping's (id 8)", outputLine)
+	}
+}
