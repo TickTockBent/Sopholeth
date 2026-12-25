@@ -14,8 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -97,6 +95,10 @@ type Server struct {
 
 	maxFrameBytes int
 
+	// scanPage reads one bounded page of live keys. It is the cluster
+	// node's ScanPage; tests replace it to observe the paging.
+	scanPage func(prefix, cursor string, limit int) []string
+
 	writeMu sync.Mutex
 }
 
@@ -108,6 +110,7 @@ func NewServer(cn *cluster.ClusterNode, in io.Reader, out io.Writer, minTTL, max
 		in:            bufio.NewReaderSize(in, readBufferBytes),
 		out:           out,
 		maxFrameBytes: MaxFrameBytes,
+		scanPage:      cn.ScanPage,
 	}
 }
 
@@ -634,18 +637,29 @@ func (s *Server) toolExists(args map[string]interface{}) (any, error) {
 	}, nil
 }
 
+// listKeysPageSize is how many keys list_keys reads per store read lock. It
+// is the same page size the HTTP /v1/keys handler uses for a listing without
+// a limit.
+const listKeysPageSize = storage.MaxScanPageLimit
+
+// toolListKeys returns every live local key under the optional prefix, in
+// lexicographic order. It reads in pages and lets go of the store lock
+// between them, so a large keyspace does not hold writers up for the whole
+// walk (#291). The listing is therefore not one snapshot: a key written or
+// expired during the walk may or may not appear.
 func (s *Server) toolListKeys(args map[string]interface{}) (any, error) {
-	keys := s.cluster.Scan()
-	if v, ok := args["prefix"].(string); ok && v != "" {
-		filtered := keys[:0:0]
-		for _, k := range keys {
-			if strings.HasPrefix(k, v) {
-				filtered = append(filtered, k)
-			}
+	prefix, _ := args["prefix"].(string)
+
+	keys := []string{}
+	pageCursor := ""
+	for {
+		page := s.scanPage(prefix, pageCursor, listKeysPageSize)
+		keys = append(keys, page...)
+		if len(page) < listKeysPageSize {
+			break
 		}
-		keys = filtered
+		pageCursor = page[len(page)-1]
 	}
-	sort.Strings(keys)
 	return map[string]any{"keys": keys}, nil
 }
 

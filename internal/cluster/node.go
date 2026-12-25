@@ -121,7 +121,6 @@ type Store interface {
 	Put(key string, data []byte, ttl time.Duration) error
 	Get(key string) ([]byte, bool)
 	GetWithMetadata(key string) ([]byte, time.Time, time.Duration, bool) // data, createdAt, originalTTL, exists
-	Scan() []string
 	ScanPage(prefix, cursor string, limit int) []string
 }
 
@@ -637,10 +636,6 @@ func (cn *ClusterNode) countAckLocked(messageID string, writeOp *WriteOperation,
 	delete(cn.pendingWrites, messageID)
 	writeOp.markComplete()
 	return ackReachedQuorum
-}
-
-func (cn *ClusterNode) Scan() []string {
-	return cn.store.Scan()
 }
 
 func (cn *ClusterNode) ScanPage(prefix, cursor string, limit int) []string {

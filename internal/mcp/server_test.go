@@ -18,7 +18,7 @@ import (
 // newTestServer returns a Server wired to a single-node cluster, ready for
 // in-process MCP calls. Tests construct the cluster directly (skipping the
 // gossip listener) because the MCP handlers only touch ClusterNode.Put,
-// GetWithMetadata, and Scan — no peers are involved.
+// GetWithMetadata, and ScanPage — no peers are involved.
 func newTestServer(t *testing.T) (*cluster.ClusterNode, *Server, *io.PipeReader, *io.PipeWriter, *io.PipeReader, *io.PipeWriter) {
 	t.Helper()
 
