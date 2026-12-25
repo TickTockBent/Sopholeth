@@ -248,6 +248,23 @@ and routing its ACKs back down is not implemented (#153). Public WebSocket
 participation remains disabled pending multi-substrate validation and
 safeguards; the testnet uses HTTP gossip.
 
+Neither end of an attachment waits for the operating system to notice a dead
+peer. Once the hello and welcome handshake completes, the substrate and the
+transient each send a WebSocket ping every 30 seconds and count the pings the
+other leaves unanswered; only a pong resets the count, not other traffic.
+After three unanswered pings in a row the next tick closes the connection, so
+a peer that goes silent or half-open is dropped 120 seconds (four intervals)
+after the last ping it answered, which is between 90 and 120 seconds after it
+went silent (#140). Each ping write is bounded by the 10-second write
+timeout. The substrate then removes the child and frees its socket and its
+place in the HTTP connection cap; the transient starts looking for another
+parent. A connection whose socket fails outright is dropped as soon as the
+read fails. Before the handshake the bounds are shorter: an accepted
+connection that sends no hello is closed after 30 seconds, a malformed hello
+at once, and a refused hello half a second after its goodbye. Ping and pong
+are WebSocket control frames, not gossip messages, and say nothing about who
+the peer is.
+
 Any transient may attach to a substrate and share topology, whatever enclave
 its hello names. From a child, a substrate accepts topology frames only
 (`PING`, `PONG`, `SYNC`, `SYNC_REQUEST`). It drops a child's `PUT` and `ACK`

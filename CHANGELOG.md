@@ -156,6 +156,27 @@
   heartbeat and send queue goroutine has exited. Goodbyes and closes go out
   in parallel, so a stalled child costs one write timeout, not one each.
   `Stop` is safe to call more than once.
+- Run the WebSocket heartbeat on accepted children and bound a silent
+  peer's lifetime (#140, #144). Only the transient pinged its parent; a
+  substrate never pinged a child, so a half-open or silent child stayed in
+  the children map, with its socket, its goroutines and (since #219) a place
+  in the HTTP connection cap, until the OS gave up on the TCP flow. The tree
+  manager now starts the ping/pong heartbeat on both ends when the handshake
+  completes: in `HandleHello` for an accepted child and in `Attach` for a
+  parent (it used to start only on the reattach path). A peer that leaves
+  three pings in a row unanswered is dropped on the next tick:
+  `ws.SilentPeerTimeout`, 4 x 30 s = 120 s after the last ping it answered,
+  not the ~90 s older comments claimed. Only a pong counts as liveness. Ping
+  writes are bounded by the 10 s write timeout, and the heartbeat goroutine
+  ends with its connection and is joined by `Connection.Wait`. A redirected
+  hello and a connection that never says hello get no heartbeat; their own
+  timers already bound them. `tree.Options.HeartbeatInterval` and
+  `Connection.StartHeartbeatEvery` let tests shorten the interval; there is
+  no new setting, message type or wire field.
+  The no-hello watchdog leak in #144 was already fixed by #142: the
+  connection supervisor exits as soon as its connection closes. New tests
+  pin it for a malformed hello, an immediate close, a redirected hello, the
+  no-hello timeout, and shutdown with each of those pending.
 
 ### Storage
 

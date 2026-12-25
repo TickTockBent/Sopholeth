@@ -635,7 +635,7 @@ func TestHeartbeatTerminatesAfterMaxMissed(t *testing.T) {
 
 	// Silence the server's pong replies by replacing the ping handler with
 	// a no-op. The client will never receive pongs and should self-terminate
-	// after MaxMissedPongs intervals.
+	// on the tick after MaxMissedPongs unanswered pings.
 	server.ws.SetPingHandler(func(string) error { return nil })
 
 	closed := make(chan struct{}, 1)
