@@ -147,7 +147,7 @@ Responses set `Cache-Control: no-store` and `X-Accel-Buffering: no`.
 | Method and path | Purpose |
 | --- | --- |
 | `GET /v1/health` | Process health, node ID, and configured network. |
-| `GET /v1/status` | Node status, storage and runtime statistics. |
+| `GET /v1/status` | Node status, storage and runtime statistics. `version` is the build version: a release tag, a commit, or `devel` for an image built without one. |
 | `GET /v1/topology` | Known peers, enclave membership, and tree attachment state. `attached` is always present and is true only while the node has a WebSocket parent; `parent_id` appears only then. |
 | `GET /v1/stream` | SSE snapshot and live changes in the local store; see [stream format](#live-stream). |
 | `GET /v1/metrics` | Prometheus metrics grouped under `gossip_*`, `http_*`, and `discovery_*`. |

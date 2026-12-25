@@ -55,8 +55,9 @@ clean:
 	go clean
 	rm -rf bin/
 
+# The build context has no .git, so the image gets its version from here.
 docker-build:
-	docker build -t $(IMAGE_NAME) .
+	docker build --build-arg VERSION=$(shell git rev-parse HEAD) -t $(IMAGE_NAME) .
 
 docker-run:
 	docker run --rm -p 127.0.0.1:8080:8080 -e NODE_NETWORK=private $(IMAGE_NAME)

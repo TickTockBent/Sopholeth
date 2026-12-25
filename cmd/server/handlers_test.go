@@ -14,6 +14,7 @@ import (
 
 	"github.com/gorilla/mux"
 
+	"sopholeth/internal/buildinfo"
 	"sopholeth/internal/cluster"
 	"sopholeth/internal/node"
 )
@@ -420,6 +421,11 @@ func TestStatusEndpoint(t *testing.T) {
 	}
 	if resp["memory"] == nil {
 		t.Error("missing memory field")
+	}
+	// The build version is reported so an operator can tell what a node
+	// runs without shelling in (CLO-850).
+	if reportedVersion, _ := resp["version"].(string); reportedVersion == "" || reportedVersion != buildinfo.Version() {
+		t.Errorf("version = %q, want %q", reportedVersion, buildinfo.Version())
 	}
 }
 

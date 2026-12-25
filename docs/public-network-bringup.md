@@ -185,7 +185,7 @@ make check-public-release OMEGA_EXPECTED_SHA256="$omega_fingerprint"
 make build-soph
 release_commit=$(git rev-parse HEAD)
 test -z "$(git status --porcelain)" || { echo 'Use the clean reviewed release checkout'; exit 1; }
-docker build -t "sopholeth/public-test:$release_commit" .
+docker build --build-arg "VERSION=$release_commit" -t "sopholeth/public-test:$release_commit" .
 node_image=$(docker image inspect "sopholeth/public-test:$release_commit" --format '{{.Id}}')
 docker pull nginx@sha256:985220252f3863977e468f611ef118ebd01421289dd86ee1ae99cb068c3bce2b
 sha256sum bin/soph
