@@ -59,29 +59,35 @@ func (f *FakeNode) Value(key string) ([]byte, bool) {
 	return v, ok
 }
 
-// Handler serves the /v1 API.
+// Handler serves the /v1 API. Like the node, it matches the request path
+// exactly as sent and never redirects to a cleaned path (CLO-887): under
+// /v1/data/ everything after the prefix is the key, and any other path that
+// is not one of the routes, a doubled slash or dot segment included, is
+// answered 404. An http.ServeMux would answer those with a 307 instead.
 func (f *FakeNode) Handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/data/", f.handleData)
-	mux.HandleFunc("/v1/keys", f.handleKeys)
-	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{
-			"status": "healthy", "node_id": f.NodeID, "network": f.Network, "enclave": f.Enclave,
-		})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v1/data/"):
+			f.handleData(w, r)
+		case r.URL.Path == "/v1/keys":
+			f.handleKeys(w, r)
+		case r.URL.Path == "/v1/health":
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]string{
+				"status": "healthy", "node_id": f.NodeID, "network": f.Network, "enclave": f.Enclave,
+			})
+		case r.URL.Path == "/v1/status":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"status":"healthy","node_id":%q,"uptime":"1s"}`, f.NodeID)
+		case r.URL.Path == "/v1/topology":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"node_id":%q,"enclave":%q,"peers":[]}`, f.NodeID, f.Enclave)
+		case r.URL.Path == "/v1/metrics":
+			fmt.Fprint(w, "# HELP http_requests_total Total requests.\nhttp_requests_total 1\n")
+		default:
+			http.NotFound(w, r)
+		}
 	})
-	mux.HandleFunc("/v1/status", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"status":"healthy","node_id":%q,"uptime":"1s"}`, f.NodeID)
-	})
-	mux.HandleFunc("/v1/topology", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"node_id":%q,"enclave":%q,"peers":[]}`, f.NodeID, f.Enclave)
-	})
-	mux.HandleFunc("/v1/metrics", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "# HELP http_requests_total Total requests.\nhttp_requests_total 1\n")
-	})
-	return mux
 }
 
 func (f *FakeNode) record(r *http.Request) {
@@ -103,6 +109,12 @@ func (f *FakeNode) handleData(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodPut:
+		// "." and ".." are keys no write accepts; a read of one finds
+		// nothing, below.
+		if key == "." || key == ".." {
+			http.Error(w, "key must not be '.' or '..'", http.StatusBadRequest)
+			return
+		}
 		if f.Full {
 			http.Error(w, "Node storage capacity exceeded", http.StatusInsufficientStorage)
 			return

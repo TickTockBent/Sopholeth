@@ -1353,6 +1353,14 @@
   preserving known write outcomes. Add command-specific help.
 - Add `internal/client`, the reusable node API client the CLI is built on,
   and `internal/client/clienttest`, an in-memory node for tests.
+- Make the test node in `internal/client/clienttest` answer uncleaned paths
+  as the node does (CLO-890). It routed with an `http.ServeMux`, so a path
+  with a doubled slash or a dot segment got the `307` the node stopped
+  sending in CLO-887, and a client test could pass on a request the node
+  refuses. It now matches the path as sent: under `/v1/data/` the rest of
+  the path is the key (`400` for a key with a `/`, `400` for a PUT of `.` or
+  `..`, `404` for a read of them), and any other unknown path answers `404`.
+  Clean paths answer as before. No node or client behaviour changes.
 
 ### Websites
 
