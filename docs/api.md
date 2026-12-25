@@ -208,9 +208,11 @@ accepts string values; encode binary payloads, such as ciphertext, before
 passing them through this interface. MCP listing does not currently expose
 HTTP cursor pagination.
 
-MCP TTL defaults to 1800 seconds and numeric values are clamped to local
+MCP TTL defaults to 1800 seconds and whole-number values are clamped to local
 bounds. Unlike HTTP, an explicit nonpositive integer is clamped to the
-minimum, and a nonnumeric argument returns a tool error.
+minimum. A `ttl_seconds` that is not a number, or that has a fractional part
+(`600.7`; `600.0` is fine), returns a tool error, and so does a `key` that is
+not a string. An absent or empty `key` gets a generated one.
 
 The store response's expiry is an estimate produced after the write completes.
 Use retrieve or exists for metadata from the actual stored entry.
@@ -238,6 +240,9 @@ found (`-32601`); clients of that revision then fall back to `initialize`.
 | `tools/call` with an unknown or empty tool name | JSON-RPC error `-32602` |
 | A tool ran and failed, including bad arguments | Result with `isError: true` |
 | Line is not valid JSON | JSON-RPC error `-32700` with a null `id` |
+| Line or batch element is JSON but not an object | JSON-RPC error `-32600` with a null `id` |
+| Object with no `method` and no `result` or `error`, or a `method` that is not a string | JSON-RPC error `-32600` with the object's `id`, or null without one |
+| Response object (a `result` or `error`, no `method`) | No reply; the server sends the client no requests |
 | Line longer than 10 MiB | JSON-RPC error `-32600` with a null `id`; the line is discarded |
 
 One message may be at most 10 MiB (10,485,760 bytes), not counting the line
@@ -246,3 +251,9 @@ answered with one error whose `data.max_frame_bytes` gives the limit, and the
 server goes on to the next line. The `id` is null because the request was not
 parsed. See [MCP defaults](configuration.md#mcp-defaults) for how this relates
 to the value limit.
+
+The server works on at most 16 lines at once. A line is one request, one
+notification or one batch; the elements of a batch run one after another.
+With 16 in flight it stops reading stdin until one finishes, so further
+messages wait in the pipe and are not refused. When stdin closes, the server
+answers everything it has read before it exits. The number is fixed.

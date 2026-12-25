@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"time"
 
@@ -46,6 +47,19 @@ const MaxFrameBytes = int(ws.MaxFrameBytes)
 // readBufferBytes is the size of the input buffer. It bounds how much is
 // read at a time, not how long a line may be; MaxFrameBytes does that.
 const readBufferBytes = 64 * 1024
+
+// maxInFlightRequests is how many input lines the server works on at once.
+// A line is one request, one notification or one batch. When that many are
+// in flight, Run stops taking lines until one finishes: the next line waits
+// in the pipe and the host's writes block, which is the backpressure a stdio
+// pipe already offers. Nothing is refused, so a client never has to retry.
+//
+// Sixteen is more than one MCP host sends in parallel (the tool calls of one
+// model turn), and it bounds the input held in memory: at most this many
+// frames in flight, one handed to Run and waiting for a slot, one queued
+// behind it and one being read, each of at most MaxFrameBytes. It is not
+// configurable.
+const maxInFlightRequests = 16
 
 // supportedProtocolVersions lists the MCP revisions this server implements,
 // newest first. Each was checked against its published lifecycle, tools and
@@ -152,12 +166,20 @@ func readFrame(reader *bufio.Reader, maxFrameBytes int) (inboundFrame, error) {
 	}
 }
 
-// Run reads requests until stdin closes or ctx is cancelled. Each request
-// is dispatched in its own goroutine so a slow tools/call doesn't head-of-
-// line block the next request.
+// Run reads requests until stdin closes or ctx is cancelled. Each line is
+// dispatched in its own goroutine so a slow tools/call doesn't head-of-line
+// block the next request, with at most maxInFlightRequests lines in flight.
+// At that cap Run waits for a slot before it takes another line.
+//
+// Run returns only after every dispatched line has finished. When stdin
+// closes while Run waits for a slot, the lines already read are still
+// served. When ctx is cancelled, Run stops waiting at once and lines not yet
+// dispatched are dropped unanswered.
 func (s *Server) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
+
+	requestSlots := make(chan struct{}, maxInFlightRequests)
 
 	// Buffered + ctx-aware send so a Run() exit via ctx cancellation
 	// doesn't strand the reader goroutine forever blocked on `frames <-`.
@@ -205,9 +227,15 @@ func (s *Server) Run(ctx context.Context) error {
 				s.writeMessage(oversizedError)
 				continue
 			}
+			select {
+			case requestSlots <- struct{}{}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 			wg.Add(1)
 			go func(raw []byte) {
 				defer wg.Done()
+				defer func() { <-requestSlots }()
 				s.dispatch(ctx, raw)
 			}(frame.payload)
 		}
@@ -216,11 +244,15 @@ func (s *Server) Run(ctx context.Context) error {
 
 // ─── JSON-RPC types ─────────────────────────────────────────────────
 
-type rpcRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
+// inboundMessage is one JSON-RPC object from the client. Every member is
+// kept raw so that a member of the wrong type is told apart from a line that
+// is not JSON. Result and Error are read only to recognize a response.
+type inboundMessage struct {
+	ID     json.RawMessage `json:"id"`
+	Method json.RawMessage `json:"method"`
+	Params json.RawMessage `json:"params"`
+	Result json.RawMessage `json:"result"`
+	Error  json.RawMessage `json:"error"`
 }
 
 type rpcResponse struct {
@@ -258,7 +290,9 @@ func (s *Server) dispatch(ctx context.Context, raw []byte) {
 // notifications answered with one array of responses, or with nothing when
 // every element was a notification. MCP 2025-03-26 requires servers to
 // receive batches; the revisions before and after do not use them. Elements
-// are processed in order.
+// are processed in order, one at a time, on the goroutine of the line that
+// carried them. A batch therefore holds one of the maxInFlightRequests slots
+// however many elements it has, and never waits for a second one.
 func (s *Server) dispatchBatch(ctx context.Context, raw []byte) {
 	var batchElements []json.RawMessage
 	if err := json.Unmarshal(raw, &batchElements); err != nil {
@@ -290,23 +324,40 @@ func nullIDError(code int, message string) rpcResponse {
 	}
 }
 
-// process handles one request or notification and returns the response to
-// send, or nil for a notification.
+// process handles one line, or one element of a batch, and returns the
+// response to send. It returns nil for a notification and for a response
+// object.
 func (s *Server) process(ctx context.Context, raw []byte) *rpcResponse {
-	var req rpcRequest
+	var req inboundMessage
 	if err := json.Unmarshal(raw, &req); err != nil {
-		// No ID available — emit a parse error with a null id so a
-		// conforming client can still surface it. Notifications also fail
-		// parse here, but that's correct: a malformed frame is a protocol
-		// error either way.
+		// No ID available, so the error carries a null id. Text that is not
+		// JSON is a parse error. JSON that is not an object (a number, a
+		// string, null, an array inside a batch) is an invalid request.
 		response := nullIDError(codeParseError, err.Error())
+		if json.Valid(raw) {
+			response = nullIDError(codeInvalidRequest, "request must be a JSON object")
+		}
 		return &response
+	}
+
+	if len(req.Method) == 0 {
+		// An object with a result or an error and no method is a response.
+		// This server sends the client no requests, so every response is
+		// unsolicited, and JSON-RPC does not answer a response.
+		if len(req.Result) > 0 || len(req.Error) > 0 {
+			return nil
+		}
+		return invalidRequest(req.ID, "request has no method")
+	}
+	var method string
+	if err := json.Unmarshal(req.Method, &method); err != nil || bytes.Equal(req.Method, []byte("null")) {
+		return invalidRequest(req.ID, "method must be a string")
 	}
 
 	// Notification: no id field. JSON-RPC requires we MUST NOT respond.
 	isNotification := len(req.ID) == 0
 
-	result, rpcErr := s.handle(ctx, req.Method, req.Params)
+	result, rpcErr := s.handle(ctx, method, req.Params)
 
 	if isNotification {
 		return nil
@@ -319,6 +370,16 @@ func (s *Server) process(ctx context.Context, raw []byte) *rpcResponse {
 		resp.Result = result
 	}
 	return &resp
+}
+
+// invalidRequest builds the error for an object that is not a request. It
+// carries the object's id when it has one and a null id otherwise.
+func invalidRequest(requestID json.RawMessage, message string) *rpcResponse {
+	response := nullIDError(codeInvalidRequest, message)
+	if len(requestID) > 0 {
+		response.ID = requestID
+	}
+	return &response
 }
 
 // writeMessage writes one response, or one batch of responses, as a single
@@ -561,11 +622,16 @@ func (s *Server) toolStore(ctx context.Context, args map[string]interface{}) (an
 		ttl = s.maxTTL
 	}
 
+	// An absent key, or an empty one, asks for a generated key. A key of any
+	// other JSON type is refused: generating one instead would store the
+	// value somewhere the caller did not ask for.
 	key := ""
-	if v, present := args["key"]; present {
-		if k, ok := v.(string); ok {
-			key = k
+	if suppliedKey, present := args["key"]; present {
+		keyString, isString := suppliedKey.(string)
+		if !isString {
+			return nil, fmt.Errorf("key: optional string argument, got %T", suppliedKey)
 		}
+		key = keyString
 	}
 	if key == "" {
 		key = newKey()
@@ -665,9 +731,24 @@ func (s *Server) toolListKeys(args map[string]interface{}) (any, error) {
 
 // ─── helpers ────────────────────────────────────────────────────────
 
+// toInt converts a decoded JSON number to an int. JSON numbers decode as
+// float64, so 600 and 600.0 both arrive as an integral float and are
+// accepted; a number with a fractional part is refused, not truncated. A
+// float outside the int32 range is returned as the nearest end of that
+// range, because converting it to int directly is not defined and gave the
+// smallest int on amd64. The caller clamps the result to its own bounds.
 func toInt(v any) (int, error) {
 	switch n := v.(type) {
 	case float64:
+		if n != math.Trunc(n) {
+			return 0, fmt.Errorf("expected a whole number, got %v", n)
+		}
+		if n > math.MaxInt32 {
+			return math.MaxInt32, nil
+		}
+		if n < math.MinInt32 {
+			return math.MinInt32, nil
+		}
 		return int(n), nil
 	case int:
 		return n, nil
