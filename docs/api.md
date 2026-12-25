@@ -173,13 +173,22 @@ Responses set `Cache-Control: no-store` and `X-Accel-Buffering: no`.
 | Method and path | Purpose |
 | --- | --- |
 | `GET /v1/health` | Process health, node ID, and configured network. |
-| `GET /v1/status` | Node status, storage and runtime statistics. `version` is the build version: a release tag, a commit, or `devel` for an image built without one. |
+| `GET /v1/status` | Node status, storage and runtime statistics. `version` is the build version: a release tag, a commit, or `devel` for an image built without one. Served on the operator listener only when `NODE_OPERATOR_ADDR` is set. |
 | `GET /v1/topology` | Known peers, enclave membership, and tree attachment state. `attached` is always present and is true only while the node has a WebSocket parent; `parent_id` appears only then. |
 | `GET /v1/stream` | SSE snapshot and live changes in the local store; see [stream format](#live-stream). |
-| `GET /v1/metrics` | Prometheus metrics grouped under `gossip_*`, `http_*`, and `discovery_*`. |
+| `GET /v1/metrics` | Prometheus metrics grouped under `gossip_*`, `http_*`, and `discovery_*`. Served on the operator listener only when `NODE_OPERATOR_ADDR` is set. |
 | `POST /v1/bootstrap` | Peer bootstrap; gated by root status in public mode. |
 | `POST /v1/gossip/message` | Peer gossip transport. |
 | `GET /v1/ws` | WebSocket upgrade for substrate attachments. |
+
+`/v1/status` and `/v1/metrics` are for the node's operator. By default they
+are served on the HTTP port with everything else. With `NODE_OPERATOR_ADDR`
+set, the node serves them, and a copy of `/v1/health`, on that separate
+address, and the HTTP port answers `404` for both, as for an unknown path.
+The operator listener answers `GET` only and applies no rate limit and no
+CORS headers. See
+[operator listener](configuration.md#operator-listener), which also lists
+which paths are meant for clients, for peers and for the operator.
 
 Client endpoints are rate-limited per client and per node and return `429`
 with `Retry-After: 1` when a limit is reached; see

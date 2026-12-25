@@ -306,3 +306,58 @@ func TestPollerWalkCancelsCleanlyDuringEnqueue(t *testing.T) {
 		t.Fatal("Walk did not exit promptly after context cancellation")
 	}
 }
+
+// TestPollerKeepsNodeWhoseStatusAndMetricsAnswer404 covers a node that runs
+// an operator listener (NODE_OPERATOR_ADDR): its main listener, the address
+// topology advertises, answers 404 for /v1/status and /v1/metrics. The node
+// must stay in the walk as reachable, with its identity from topology and
+// its peers followed; only its status and metrics figures are missing.
+func TestPollerKeepsNodeWhoseStatusAndMetricsAnswer404(t *testing.T) {
+	ordinaryNode := startFakeNode(t, "node-ordinary", "default")
+	ordinaryNode.uptime = "2h"
+
+	var statusRequests, metricsRequests atomic.Int64
+	operatorListenerNodeMux := http.NewServeMux()
+	operatorListenerNodeMux.HandleFunc("/v1/topology", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"node_id":"node-operator-listener","enclave":"default","peers":[{"id":"node-ordinary","address":%q,"http_port":%d,"enclave":"default"}]}`,
+			ordinaryNode.host, ordinaryNode.httpPort)
+	})
+	operatorListenerNodeMux.HandleFunc("/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		statusRequests.Add(1)
+		http.NotFound(w, r)
+	})
+	operatorListenerNodeMux.HandleFunc("/v1/metrics", func(w http.ResponseWriter, r *http.Request) {
+		metricsRequests.Add(1)
+		http.NotFound(w, r)
+	})
+	operatorListenerNode := httptest.NewServer(operatorListenerNodeMux)
+	t.Cleanup(operatorListenerNode.Close)
+
+	poller := NewPoller(2, 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	results := poller.Walk(ctx, []string{strings.TrimPrefix(operatorListenerNode.URL, "http://")})
+
+	if len(results) != 2 {
+		t.Fatalf("expected both nodes in the walk, got %d (%+v)", len(results), results)
+	}
+	hidden, found := results["node-operator-listener"]
+	if !found {
+		t.Fatalf("node answering 404 for status and metrics was dropped from the walk: %+v", results)
+	}
+	if statusRequests.Load() == 0 || metricsRequests.Load() == 0 {
+		t.Fatalf("poller made %d status and %d metrics requests; the test did not exercise the 404s", statusRequests.Load(), metricsRequests.Load())
+	}
+	if hidden.unreachable {
+		t.Error("node answering 404 for status and metrics is marked unreachable; topology answered")
+	}
+	if hidden.addr.Enclave != "default" || len(hidden.peers) != 1 {
+		t.Errorf("identity and peers must come from topology: %+v", hidden)
+	}
+	if hidden.status.Uptime != "" || hidden.status.Goroutines != 0 || hidden.metrics != (NodeMetrics{}) {
+		t.Errorf("status and metrics should be empty after a 404: status %+v metrics %+v", hidden.status, hidden.metrics)
+	}
+	if ordinary, found := results["node-ordinary"]; !found || ordinary.unreachable || ordinary.status.Uptime != "2h" {
+		t.Errorf("the peer of the 404 node was not polled normally: %+v", ordinary)
+	}
+}

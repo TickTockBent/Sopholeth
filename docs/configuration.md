@@ -140,6 +140,7 @@ peer records a node keeps is not bounded.
 | `NODE_STATE_DIR` | `$HOME/.sopholeth/state` | Persistent service-owned state; HTTPS trust lives in its `discovery/` subdirectory. |
 | `NODE_PPROF_ENABLED` | `false` | Enable a separate profiling listener. |
 | `NODE_PPROF_ADDR` | `127.0.0.1:6060` | Profiling listener address. |
+| `NODE_OPERATOR_ADDR` | Empty | `host:port` of a separate listener for `/v1/metrics` and `/v1/status`. When set, the main listener answers `404` for both. See [operator listener](#operator-listener). |
 
 ### Rate limits
 
@@ -333,6 +334,90 @@ public metadata and rollback history, never signing keys or application
 payloads. The trust directory is private; missing/corrupt existing state is not
 silently reset. Set the variable explicitly for service accounts without a
 home. The node no longer reads the legacy `NODE_CACHE_DIR` DNS cache.
+
+## Operator listener
+
+By default a node serves everything on its one HTTP port, including
+`/v1/metrics` (the whole Prometheus registry) and `/v1/status` (memory
+statistics, goroutine count, uptime and version). Whoever can reach the port
+can read both. `NODE_OPERATOR_ADDR` moves those two to a second listener
+(#222):
+
+- **Unset (the default):** no second listener. `/v1/metrics` and `/v1/status`
+  are served on the main listener, as before.
+- **Set to `host:port`:** the node opens a second listener on that address
+  serving `GET /v1/metrics`, `GET /v1/status` and `GET /v1/health`, and
+  nothing else. The main listener then answers `404` for `/v1/metrics` and
+  `/v1/status`, the same `404` any unknown path gets. `/v1/health` stays on
+  the main listener too, because proxies, health checks and `soph join` use
+  it.
+
+The startup log says which applies: `Operator listener bound to
+<address>:<port> ...`, or `Operator listener: off (NODE_OPERATOR_ADDR unset);
+/v1/metrics and /v1/status are served on the main listener`.
+
+The operator listener is for the operator's own network. It has no rate
+limit, no connection cap, no CORS headers and no authentication, and it
+answers `GET` only. Bind it where only the operator can reach it:
+`127.0.0.1:9100` on a host, or a private interface. An empty host (`:9100`)
+or `0.0.0.0` binds every interface, which in a container is how a scraper on
+the same Docker network reaches it; do not publish that port. The request
+timeouts are those of the main listener (see
+[connection limits and timeouts](#connection-limits-and-timeouts)).
+
+The node binds the operator listener at startup, right after the main
+listener and before it contacts any peer. If the address is not `host:port`,
+cannot be bound, or uses the main HTTP port or the port of an enabled pprof
+listener, the node logs `Operator listen failed` with the reason and exits.
+Port `0` lets the operating system pick; the log line shows the result. At
+shutdown the listener stops with the node; a request still in flight on it
+gets 2 seconds.
+
+The address is local configuration. It is not advertised: nothing in
+`/v1/topology`, gossip or bootstrap carries it, and peers never use it.
+
+### Who each path is for
+
+For a node that clients and peers reach directly, without a proxy that
+filters paths:
+
+| Audience | Paths | Listener |
+| --- | --- | --- |
+| Anyone | `PUT`, `GET`, `HEAD /v1/data/{key}`; `GET /v1/keys`; `GET /v1/stream` (unless `NODE_STREAM=off`); `GET /v1/health`; `GET /v1/topology` | Main |
+| Peers | `POST /v1/gossip/message`; `POST /v1/bootstrap`; `GET /v1/ws` (answered `404` by a node that accepts no children) | Main |
+| Operator | `GET /v1/metrics`; `GET /v1/status` | Operator listener when `NODE_OPERATOR_ADDR` is set, otherwise main |
+| Operator | `/debug/pprof/` | pprof listener, only with `NODE_PPROF_ENABLED=true` |
+
+"Peers" describes who the paths are meant for, not who may call them: the
+node cannot tell a peer from any other caller, and `NODE_CLUSTER_SECRET`
+is the only check on those paths. The node has no client authentication on
+any path.
+
+`/v1/topology` keeps publishing peer IDs, addresses and ports, on the main
+listener, whether or not the operator listener is on. This is the recorded
+decision for #222: routing addresses are operational metadata the mesh
+needs, and the [core principles](core-principles.md#opaque-key-value-storage)
+say peer addresses can be visible in API responses. Topology is not
+anonymized and is not moved to the operator listener.
+
+### Tools that read status and metrics
+
+- **Prometheus** and other scrapers: point them at the operator address,
+  path `/v1/metrics`.
+- **`soph status` and `soph metrics`** read from the endpoint of the saved
+  network. Against a main listener that answers `404` they report the `404`
+  and name the operator listener as the likely reason. To use them, save the
+  operator address
+  as its own network, which works because the operator listener serves
+  `/v1/health`: `soph join 127.0.0.1:9100 --name node-operator`, then
+  `soph --network node-operator status`. Only `health`, `status` and
+  `metrics` work on that network; every other command gets `404`.
+- **The dashboard** reads `/v1/status` and `/v1/metrics` from the address
+  each node advertises in topology and has no setting for an operator
+  address. A node with an operator listener stays on the map as reachable,
+  with its peers and edges, but its uptime, heap, goroutine and gossip
+  counter figures read `0`. The snapshot has no field that tells this from a
+  real zero.
 
 ## MCP defaults
 

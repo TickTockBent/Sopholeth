@@ -86,6 +86,19 @@ exception above) can set `CF-Connecting-IP` itself and choose its rate-limit
 bucket. It is still subject to the node-wide limit and the nginx limits.
 Closing it needs the Docker upgrade or an nginx check of the tunnel source.
 
+### Metrics and status exposure
+
+The roots do not set `NODE_OPERATOR_ADDR`, and nothing changes for them
+(#222). Their node container publishes no host port, so nginx already
+decides what each root reveals: it passes `/v1/health`, `/v1/status`,
+`/v1/topology` and the data routes, and answers `404` for `/v1/metrics`.
+That policy stays in the
+[ingress configuration](examples/public-network/nginx.conf). The setting is
+for nodes that clients reach directly; see
+[operator listener](configuration.md#operator-listener). Setting it on a
+root would turn the public `/v1/status` into a `404` from the node, so
+leave it unset unless that is the intent.
+
 ### Peer gossip rate limit
 
 `/v1/gossip/message` and `/v1/bootstrap` are publicly routed on the roots,

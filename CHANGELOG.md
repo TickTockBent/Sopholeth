@@ -43,6 +43,25 @@
 
 ### HTTP ingress
 
+- Add `NODE_OPERATOR_ADDR`, a separate listener for `/v1/metrics` and
+  `/v1/status` (#222). A node served both on its one HTTP port, next to the
+  data API, so what a directly reachable node revealed (the whole Prometheus
+  registry, memory statistics, goroutine count, uptime, version) was decided
+  only by whatever proxy sat in front of it. With the setting unset nothing
+  changes. With it set to `host:port`, the node serves `GET /v1/metrics`,
+  `GET /v1/status` and `GET /v1/health` on that address and nothing else
+  there, and the main listener answers `404` for `/v1/metrics` and
+  `/v1/status`, as for any unknown path. `/v1/health` stays on the main
+  listener as well. The operator listener has no rate limit and no CORS
+  headers, is bound before the node contacts any peer, and stops the node at
+  startup with `Operator listen failed` if the address is malformed, in use,
+  or on the main HTTP port or an enabled pprof port. The address is not
+  advertised to peers. `/v1/topology` keeps publishing peer addresses and
+  ports: routing addresses are operational metadata the mesh needs. The
+  public roots keep their nginx policy and do not set it. `soph status` and
+  `soph metrics` now name the operator listener when they get a `404`; the
+  dashboard keeps such a node on the map with zero status figures. See
+  [operator listener](docs/configuration.md#operator-listener).
 - Send `Vary: Origin` on every response that passes the CORS middleware, and
   list `HEAD` in `Access-Control-Allow-Methods` (CLO-719). The node echoes the
   request's `Origin` in `Access-Control-Allow-Origin`, so a shared cache could

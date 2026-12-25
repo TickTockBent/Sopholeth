@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -583,7 +584,7 @@ func (a *app) cmdDiagnostic(ctx context.Context, which string, args []string) er
 	if len(pos) != 0 {
 		return usagef("%s takes no arguments", which)
 	}
-	_, _, c, err := a.connect(ctx)
+	_, network, c, err := a.connect(ctx)
 	if err != nil {
 		return err
 	}
@@ -600,12 +601,13 @@ func (a *app) cmdDiagnostic(ctx context.Context, which string, args []string) er
 		raw, _ = json.Marshal(h)
 	case "status":
 		raw, err = c.Status(rctx)
+		err = explainOperatorOnly(err, which, network.Endpoint)
 	case "topology":
 		raw, err = c.Topology(rctx)
 	case "metrics":
 		raw, err = c.Metrics(rctx)
 		if err != nil {
-			return err
+			return explainOperatorOnly(err, which, network.Endpoint)
 		}
 		_, err = a.stdout.Write(raw)
 		return err
@@ -626,6 +628,22 @@ func (a *app) cmdDiagnostic(ctx context.Context, which string, args []string) er
 	buf.WriteByte('\n')
 	_, err = a.stdout.Write(buf.Bytes())
 	return err
+}
+
+// explainOperatorOnly adds the likely reason to a 404 from /v1/status or
+// /v1/metrics. A node with NODE_OPERATOR_ADDR set serves those two on its
+// operator listener only and answers 404 for them on its main listener, and
+// a proxy in front of a node may withhold them too, so the bare "HTTP 404"
+// would not tell the user where to look.
+func explainOperatorOnly(err error, which, nodeEndpoint string) error {
+	var statusErr *client.StatusError
+	if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusNotFound {
+		return err
+	}
+	return fmt.Errorf("%s does not serve /v1/%s (HTTP 404). The node probably serves it on a separate operator listener (NODE_OPERATOR_ADDR), "+
+		"or a proxy in front of the node withholds it. "+
+		"If this is your node, save its operator address with 'soph join <operator address> --name <label>' and run 'soph --network <label> %s': %w",
+		nodeEndpoint, which, which, err)
 }
 
 // ---------- helpers ----------

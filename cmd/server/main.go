@@ -234,6 +234,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("HTTP listen failed: %v", err)
 	}
+	// Bind the operator listener (NODE_OPERATOR_ADDR, #222) here too, so a
+	// bad or occupied address stops the node before it contacts any peer.
+	// Nil when the setting is unset. See operator.go.
+	operatorListener, err := bindOperatorListener(os.Getenv(operatorAddressSetting), httpPort, pprofEnabled, pprofAddr)
+	if err != nil {
+		log.Fatalf("Operator listen failed: %v", err)
+	}
 	clusterNode := cluster.NewClusterNode(nodeID, address, gossipPort, httpPort, replicationFactor, int64(maxStorageMB)*1024*1024, time.Duration(writeTimeout)*time.Second, clusterSecret, enclave)
 	limits := cluster.DefaultWriteLimits()
 	limits.MaxValueBytes = envInt("NODE_MAX_VALUE_BYTES", limits.MaxValueBytes)
@@ -343,6 +350,9 @@ func main() {
 		startTime:      time.Now(),
 		streamDisabled: strings.EqualFold(os.Getenv("NODE_STREAM"), "off"),
 		streamDone:     make(chan struct{}),
+		// With an operator listener, /v1/metrics and /v1/status are served
+		// there and not by Router (#222).
+		operatorListenerEnabled: operatorListener != nil,
 	}
 
 	// Initialize security middleware
@@ -393,6 +403,11 @@ func main() {
 	if pprofEnabled {
 		logging.Info("  pprof: enabled on %s (do not expose in untrusted environments)", pprofAddr)
 	}
+	if operatorListener != nil {
+		logging.Info("  %s", operatorStartupLine(operatorListener.Addr()))
+	} else {
+		logging.Info("  %s", operatorStartupLine(nil))
+	}
 
 	// Create HTTP server for graceful shutdown support. It serves on the
 	// listener bound before the cluster node was built.
@@ -405,6 +420,7 @@ func main() {
 		TrustedProxies:          trustedProxies,
 	}).Listener(listener)
 	httpServer := server.newHTTPServer()
+	operatorServer := server.startOperatorServer(operatorListener)
 
 	// Optional pprof server on a separate listener (diagnostic plane).
 	// Uses http.DefaultServeMux which has pprof handlers auto-registered
@@ -438,6 +454,9 @@ func main() {
 			}
 			pprofCancel()
 		}
+		// The operator listener goes next, for the same reason: it holds no
+		// data-plane work. A nil operatorServer (listener off) is a no-op.
+		operatorServer.shutdown()
 
 		// Give in-flight data-plane requests up to 10 seconds to complete
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -584,6 +603,10 @@ type HTTPServer struct {
 	streamDisabled bool
 	streamDone     chan struct{}
 	streamSlots    streamSlots
+	// operatorListenerEnabled is true when NODE_OPERATOR_ADDR is set: the
+	// operator listener then serves /v1/metrics and /v1/status, and Router
+	// leaves both unregistered so they answer 404 here (#222).
+	operatorListenerEnabled bool
 	// treeManager owns substrate-transient attachment state. Always non-nil
 	// — the constructor wires one up regardless of inbound capability so
 	// transients can also call Attach when they have a substrate peer.
@@ -654,8 +677,13 @@ func (s *HTTPServer) Router() *mux.Router {
 	r.HandleFunc("/v1/data/{key}", s.getHandler).Methods("GET", "HEAD", "OPTIONS")
 	r.HandleFunc("/v1/keys", s.keysHandler).Methods("GET", "OPTIONS")
 	r.HandleFunc("/v1/health", s.healthHandler).Methods("GET", "OPTIONS")
-	r.HandleFunc("/v1/status", s.statusHandler).Methods("GET", "OPTIONS")
-	r.HandleFunc("/v1/metrics", promhttp.Handler().ServeHTTP).Methods("GET", "OPTIONS")
+	if !s.operatorListenerEnabled {
+		// With an operator listener these two are served there only, and a
+		// request here falls through to the NotFoundHandler like any
+		// unknown path (#222). See operatorHandler.
+		r.HandleFunc("/v1/status", s.statusHandler).Methods("GET", "OPTIONS")
+		r.HandleFunc("/v1/metrics", promhttp.Handler().ServeHTTP).Methods("GET", "OPTIONS")
+	}
 	r.HandleFunc("/v1/topology", s.topologyHandler).Methods("GET", "OPTIONS")
 	r.HandleFunc("/v1/stream", s.streamHandler).Methods("GET", "OPTIONS")
 
