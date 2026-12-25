@@ -342,3 +342,54 @@ func TestVersionReportsBuildVersion(t *testing.T) {
 		t.Fatalf("version output = %q, want %q", out, want)
 	}
 }
+
+// TestStatusAndMetrics404NamesTheOperatorListener: a node with
+// NODE_OPERATOR_ADDR set answers 404 for /v1/status and /v1/metrics on its
+// main listener (#222). soph says so instead of printing a bare HTTP 404,
+// and still passes a 404 from other diagnostics through unchanged.
+func TestStatusAndMetrics404NamesTheOperatorListener(t *testing.T) {
+	fakeNode := clienttest.New()
+	fakeHandler := fakeNode.Handler()
+	mainListener := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/status", "/v1/metrics", "/v1/topology":
+			http.NotFound(w, r)
+		default:
+			fakeHandler.ServeHTTP(w, r)
+		}
+	}))
+	t.Cleanup(mainListener.Close)
+
+	ta := newTestApp(t)
+	ta.mustRun(t, "", "join", strings.TrimPrefix(mainListener.URL, "http://"), "--name", "lab")
+	for _, command := range []string{"status", "metrics"} {
+		code, out, errOut := ta.run("", command)
+		if code != exitError || out != "" {
+			t.Fatalf("soph %s: exit %d, stdout %q; want exit %d and no output", command, code, out, exitError)
+		}
+		for _, want := range []string{"NODE_OPERATOR_ADDR", "operator listener", "/v1/" + command, "HTTP 404", mainListener.URL, "soph --network <label> " + command} {
+			if !strings.Contains(errOut, want) {
+				t.Fatalf("soph %s stderr lacks %q: %q", command, want, errOut)
+			}
+		}
+	}
+	code, _, errOut := ta.run("", "topology")
+	if code != exitError || strings.Contains(errOut, "NODE_OPERATOR_ADDR") || !strings.Contains(errOut, "HTTP 404") {
+		t.Fatalf("soph topology: exit %d, stderr %q; want the plain HTTP 404", code, errOut)
+	}
+
+	// Other failures of status are not blamed on the operator listener.
+	unavailable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/status" {
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
+		fakeHandler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(unavailable.Close)
+	ta.mustRun(t, "", "join", strings.TrimPrefix(unavailable.URL, "http://"), "--name", "busy")
+	code, _, errOut = ta.run("", "status")
+	if code != exitError || strings.Contains(errOut, "NODE_OPERATOR_ADDR") || !strings.Contains(errOut, "HTTP 503") {
+		t.Fatalf("soph status on a 503: exit %d, stderr %q", code, errOut)
+	}
+}

@@ -272,6 +272,11 @@ These pass the node's read-only endpoints through. `health`, `status`, and
 `topology` print indented JSON, or compact JSON with `--json`. `metrics`
 prints Prometheus text.
 
+A node with `NODE_OPERATOR_ADDR` set answers `404` for `status` and
+`metrics` on its main address, and `soph` says so. Its operator can save the
+operator address as a network of its own and read them there; see
+[operator listener](configuration.md#tools-that-read-status-and-metrics).
+
 ## Output formats
 
 Human output is the default. `--json` (a global flag, before the command)
