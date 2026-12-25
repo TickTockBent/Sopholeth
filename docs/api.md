@@ -129,8 +129,9 @@ Fetch the current full value through `GET /v1/data/<key>`. It may differ from
 the preview because the key can be overwritten or expire between requests.
 The read's TTL headers are exposed to browsers through CORS.
 
-The initial limits are eight active stream connections per node, 64 queued
-events per subscriber, 4096 snapshot entries, and a conservative 4 MiB JSON
+The limits are `NODE_STREAM_SUBSCRIBERS` active stream connections per node
+(32 by default), a quarter of those for one client and never fewer than 2, 64
+queued events per subscriber, 4096 snapshot entries, and a conservative 4 MiB JSON
 snapshot budget. An individual event has a conservative 16 KiB budget,
 including the escaped key. When live entries exceed the snapshot limits, the
 snapshot keeps the most recent writes and reports the rest in `omitted`; it
@@ -154,8 +155,14 @@ A full queue drops
 the subscriber; writes continue. Each network write has a five-second deadline. These bounds
 add memory overhead beyond the storage capacity setting.
 
-`NODE_STREAM=off` makes the endpoint return `404`. The connection limit
-returns `503` with `Retry-After: 5`. Normal request admission,
+`NODE_STREAM=off` makes the endpoint return `404`. A request over a
+connection limit is answered `503` with `Retry-After: 5` and a plain-text
+reason: `stream connection limit reached` when the node is serving all the
+streams it allows, `stream connection limit reached for this client` when
+the node has room but this client holds its share. A client is one IPv4
+address or one IPv6 `/64`, as for rate limits; see
+[stream limits](configuration.md#stream-limits). Either refusal can be
+retried: a slot is free as soon as another stream closes. Normal request admission,
 [rate limits](configuration.md#rate-limits) and CORS apply; the stream bypasses the ordinary 30-second response timeout.
 PUTs bypass it too: the request body must arrive within 30 seconds, and
 `NODE_WRITE_TIMEOUT` bounds the quorum wait.

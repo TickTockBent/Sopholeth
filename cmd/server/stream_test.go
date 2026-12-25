@@ -91,7 +91,7 @@ func TestStreamThroughRouter(t *testing.T) {
 	}
 }
 
-func TestStreamDisabledAndConnectionLimit(t *testing.T) {
+func TestStreamDisabled(t *testing.T) {
 	s, cleanup := newTestServer(t)
 	defer cleanup()
 	s.streamDisabled = true
@@ -99,12 +99,5 @@ func TestStreamDisabledAndConnectionLimit(t *testing.T) {
 	s.Router().ServeHTTP(w, httptest.NewRequest("GET", "/v1/stream", nil))
 	if w.Code != 404 {
 		t.Fatal(w.Code)
-	}
-	s.streamDisabled = false
-	s.streamActive.Store(storage.StreamSubscribers)
-	w = httptest.NewRecorder()
-	s.Router().ServeHTTP(w, httptest.NewRequest("GET", "/v1/stream", nil))
-	if w.Code != 503 || s.streamActive.Load() != storage.StreamSubscribers {
-		t.Fatal(w.Code, s.streamActive.Load())
 	}
 }

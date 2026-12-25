@@ -2,6 +2,7 @@ package node
 
 import (
 	"net/http"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -165,6 +166,17 @@ func (sm *SecurityMiddleware) getClientIP(r *http.Request) string {
 		return clientAddr.String()
 	}
 	return r.RemoteAddr
+}
+
+// ClientKey returns the client a request counts against: the address the
+// request is attributed to (see TrustedProxies), as the rate limiter groups
+// it, one IPv4 address or one IPv6 /64. Limits kept outside this package use
+// it so that "one client" means the same thing for all of them. A request
+// whose address cannot be parsed gets the zero prefix, which all such
+// requests share.
+func (sm *SecurityMiddleware) ClientKey(r *http.Request) netip.Prefix {
+	clientAddr, _ := sm.trustedProxies.clientAddr(r)
+	return rateLimitKey(clientAddr)
 }
 
 // MaxRequestSize returns the configured maximum request body size in bytes.

@@ -126,6 +126,7 @@ remain tracked in #177/#178.
 | `NODE_TRUST_PROXY` | `false` | Proxies whose forwarding headers are believed: `false`, `true` (loopback and private ranges), or a list of addresses and CIDR prefixes. |
 | `NODE_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`. |
 | `NODE_STREAM` | Enabled | Set to `off` to disable `/v1/stream`. See [stream limits](api.md#live-stream). |
+| `NODE_STREAM_SUBSCRIBERS` | `32` | `/v1/stream` connections the node serves at once. Must be positive; use `NODE_STREAM=off` to serve none. One client may hold a quarter of them, and never fewer than 2. See [stream limits](#stream-limits). |
 | `NODE_STATE_DIR` | `$HOME/.sopholeth/state` | Persistent service-owned state; HTTPS trust lives in its `discovery/` subdirectory. |
 | `NODE_PPROF_ENABLED` | `false` | Enable a separate profiling listener. |
 | `NODE_PPROF_ADDR` | `127.0.0.1:6060` | Profiling listener address. |
@@ -195,6 +196,46 @@ check. A peer whose health check is refused in three consecutive 30-second
 rounds is evicted, like an unreachable one, and returns only when bootstrap
 or a peer announcement adds it again. Watch `http_peer_rate_limited_requests_total` on the
 receiving node and `gossip_ping_failures_total` on the sender.
+
+### Stream limits
+
+`NODE_STREAM_SUBSCRIBERS` is the number of `/v1/stream` connections a node
+serves at once. A request over it is answered `503` with `Retry-After: 5`.
+Each subscriber costs the node in two ways, and the default of 32 was sized
+from measurements of both (a 4-core Xeon E-2224, busy with other work at the
+time):
+
+- Every accepted write and every expiry the sweeper removes is sent to every
+  subscriber while the store's write lock is held. With idle viewers that
+  took about 1.4 µs per event at 8 subscribers, 6.5 µs at 32, 11 µs at 64,
+  75 µs at 256 and 410 µs at 1024; a write of a 4 KiB value with no
+  subscriber took about 15 µs. The sweeper removes up to 256 expired entries
+  per lock hold, so under mass expiry that hold is up to about 1.7 ms at 32
+  and 2.9 ms at 64, against 0.1 ms with no subscriber.
+- An idle stream holds about 46 KiB. A stream that has just connected holds
+  its encoded snapshot, up to 3.8 MiB, until the client has read it or the
+  five-second write deadline passes, so a node whose every slot is taken by
+  clients that connect and do not read holds 3.8 MiB per slot: 121 MiB at 32,
+  242 MiB at 64. Building a snapshot also allocates 16–32 MiB that is freed
+  at once. None of this counts toward `NODE_MAX_STORAGE_MB`.
+
+Raise the setting on a node with memory to spare and a modest write rate;
+the lock time per write grows in proportion.
+
+One client may hold at most a quarter of the slots, rounded down, and never
+fewer than 2: 8 of the default 32, 2 of 8, 16 of 64. This is not a setting. It
+keeps a node that clients reach directly from having every slot taken from
+one address. A client over its share is answered `503` with `Retry-After: 5`
+and `stream connection limit reached for this client`; a full node answers
+`stream connection limit reached`. A client is counted as for
+[rate limits](#rate-limits): one IPv4 address or one IPv6 `/64`, taken from
+forwarding headers only behind a [trusted proxy](#trusted-proxies). Clients
+behind one address share its slots. Behind a proxy that is not trusted, every
+stream counts against the proxy's address, so all of them together get one
+client's share: set `NODE_TRUST_PROXY`. A proxy can apply a tighter cap of
+its own, as the [public-network example](examples/public-network/nginx.conf)
+does with two streams per visitor. The node keeps a count only for clients
+with a stream open.
 
 ### Connection limits and timeouts
 

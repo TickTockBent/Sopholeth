@@ -128,7 +128,7 @@ func TestStreamOverflowAndLimits(t *testing.T) {
 		t.Fatal("write blocked by full queue")
 	}
 	fresh.Close()
-	for i := 0; i < StreamSubscribers; i++ {
+	for i := 0; i < DefaultStreamSubscribers; i++ {
 		_, s, err := m.Subscribe()
 		if err != nil {
 			t.Fatal(err)
@@ -142,6 +142,72 @@ func TestStreamOverflowAndLimits(t *testing.T) {
 	m.Close()
 	if _, _, err := m.Subscribe(); !errors.Is(err, ErrStoreClosed) {
 		t.Fatal(err)
+	}
+}
+
+// The subscriber limit is the store's own setting (#218): one subscription
+// over it is refused, a closed subscription's slot is reusable, and a limit
+// lowered below the open subscriptions closes none of them.
+func TestStreamSubscriberLimitIsHonoured(t *testing.T) {
+	store := NewMemoryStore(0)
+	defer store.Close()
+	if limit := store.StreamSubscriberLimit(); limit != DefaultStreamSubscribers {
+		t.Fatalf("a new store allows %d subscribers, want the default %d", limit, DefaultStreamSubscribers)
+	}
+	for _, refusedLimit := range []int{0, -1} {
+		if err := store.SetStreamSubscriberLimit(refusedLimit); err == nil {
+			t.Fatalf("a limit of %d was accepted, want it refused", refusedLimit)
+		}
+	}
+	if limit := store.StreamSubscriberLimit(); limit != DefaultStreamSubscribers {
+		t.Fatalf("a refused limit changed the limit to %d", limit)
+	}
+
+	for _, subscriberLimit := range []int{1, 3, DefaultStreamSubscribers + 5} {
+		if err := store.SetStreamSubscriberLimit(subscriberLimit); err != nil {
+			t.Fatal(err)
+		}
+		subscriptions := make([]*Subscription, subscriberLimit)
+		for index := range subscriptions {
+			_, subscription, err := store.Subscribe()
+			if err != nil {
+				t.Fatalf("limit %d: subscription %d refused: %v", subscriberLimit, index+1, err)
+			}
+			subscriptions[index] = subscription
+		}
+		if _, _, err := store.Subscribe(); !errors.Is(err, ErrStreamLimit) {
+			t.Fatalf("limit %d: subscription %d returned %v, want ErrStreamLimit", subscriberLimit, subscriberLimit+1, err)
+		}
+		subscriptions[0].Close()
+		_, reusedSlot, err := store.Subscribe()
+		if err != nil {
+			t.Fatalf("limit %d: the slot a closed subscription freed was refused: %v", subscriberLimit, err)
+		}
+		subscriptions[0] = reusedSlot
+
+		if subscriberLimit > 1 {
+			// Lowering the limit refuses new subscriptions and keeps the
+			// open ones, which still receive events.
+			if err := store.SetStreamSubscriberLimit(1); err != nil {
+				t.Fatal(err)
+			}
+			subscriptions[1].Close()
+			if _, _, err := store.Subscribe(); !errors.Is(err, ErrStreamLimit) {
+				t.Fatalf("limit lowered from %d to 1 with %d open: a new subscription returned %v, want ErrStreamLimit", subscriberLimit, subscriberLimit-1, err)
+			}
+			store.Put("after-lowering", nil, time.Minute)
+			select {
+			case event := <-subscriptions[0].Events():
+				if event.Entry.Key != "after-lowering" {
+					t.Fatal(event)
+				}
+			case <-subscriptions[0].Done():
+				t.Fatal("lowering the limit closed an open subscription")
+			}
+		}
+		for _, subscription := range subscriptions {
+			subscription.Close()
+		}
 	}
 }
 
@@ -229,7 +295,7 @@ func TestRejectedWriteHasNoEvent(t *testing.T) {
 }
 
 func BenchmarkPutWithStream(b *testing.B) {
-	for _, viewers := range []int{0, 1, StreamSubscribers} {
+	for _, viewers := range []int{0, 1, DefaultStreamSubscribers} {
 		b.Run(fmt.Sprintf("viewers=%d", viewers), func(b *testing.B) {
 			m := NewMemoryStore(0)
 			defer m.Close()

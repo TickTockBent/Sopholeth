@@ -2,17 +2,49 @@ package storage
 
 import (
 	"errors"
+	"fmt"
 	"time"
 )
 
 // Streaming is a bounded observation of the current store, with no replay log.
 const (
-	StreamPreviewBytes    = 4096
-	StreamSubscribers     = 8
-	StreamQueueSize       = 64
-	StreamSnapshotBytes   = 4 << 20
-	StreamSnapshotEntries = 4096
-	streamEventBytes      = 16 << 10
+	StreamPreviewBytes = 4096
+	// DefaultStreamSubscribers is how many subscriptions a store allows at
+	// once unless SetStreamSubscriberLimit says otherwise
+	// (NODE_STREAM_SUBSCRIBERS, #218). It was 8, fixed.
+	//
+	// Every subscriber adds to two costs, both measured on go1.27
+	// linux/amd64 (a 4-core Xeon E-2224 that was busy with other work, so
+	// read the times as upper estimates):
+	//
+	// Write path. Each accepted write and each swept expiry sends one event
+	// to every subscriber under the store's write lock. With subscribers
+	// parked in a receive, as idle viewers are, BenchmarkStreamFanOut
+	// measured about 1.4 us per event at 8 subscribers, 6.5 us at 32, 11 us
+	// at 64, 75 us at 256 and 410 us at 1024; a Put of a 4 KiB value with
+	// no subscriber took about 15 us on the same machine. A sweep batch
+	// sends DefaultSweepBatch expiries in one hold, so that hold is up to
+	// about 1.7 ms at 32 and 2.9 ms at 64, against 0.1 ms with nobody
+	// subscribed.
+	//
+	// Memory. An idle stream holds about 46 KiB (its 64-event queue is 9.5
+	// KiB; the rest is the connection and two goroutines): 1.5 MiB at 32.
+	// The cost that matters is a new stream whose client does not read: the
+	// handler holds the encoded snapshot, up to 3.8 MiB, until its
+	// five-second write deadline. All slots stalled at once is 121 MiB at
+	// 32 and 242 MiB at 64, and building each snapshot allocates 16-32 MiB
+	// of short-lived garbage on top.
+	//
+	// 32 keeps the stalled-snapshot worst case and a 64 MiB store well
+	// inside the public roots' 384 MiB GOMEMLIMIT and 512 MiB container,
+	// and keeps the fan-out under half the cost of the write it rides on.
+	// 64 fits the write path nearly as well but leaves the memory case with
+	// little room there; a node with more memory can raise the setting.
+	DefaultStreamSubscribers = 32
+	StreamQueueSize          = 64
+	StreamSnapshotBytes      = 4 << 20
+	StreamSnapshotEntries    = 4096
+	streamEventBytes         = 16 << 10
 
 	// StreamSnapshotVisits caps how many stored entries one Subscribe call
 	// visits under the write lock, counting the expired and oversized
@@ -85,6 +117,27 @@ func (s *Subscription) Close() {
 	}
 }
 
+// SetStreamSubscriberLimit sets how many subscriptions the store allows at
+// once. It must be positive. Subscriptions already open stay open when the
+// limit is lowered below their number; new ones are refused until enough
+// have closed.
+func (m *MemoryStore) SetStreamSubscriberLimit(limit int) error {
+	if limit <= 0 {
+		return fmt.Errorf("stream subscriber limit must be positive, got %d", limit)
+	}
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	m.streamSubscriberLimit = limit
+	return nil
+}
+
+// StreamSubscriberLimit is how many subscriptions the store allows at once.
+func (m *MemoryStore) StreamSubscriberLimit() int {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	return m.streamSubscriberLimit
+}
+
 // Subscribe captures the snapshot and registers for subsequent mutations in
 // one critical section, so the subscriber receives every event published
 // after its snapshot exactly once. Encoding and network I/O happen after the
@@ -110,7 +163,7 @@ func (m *MemoryStore) Subscribe() (Snapshot, *Subscription, error) {
 	if m.closed {
 		return Snapshot{}, nil, ErrStoreClosed
 	}
-	if len(m.subscribers) >= StreamSubscribers {
+	if len(m.subscribers) >= m.streamSubscriberLimit {
 		return Snapshot{}, nil, ErrStreamLimit
 	}
 	snapshot := Snapshot{Now: m.now(), Entries: make([]StreamEntry, 0)}

@@ -118,8 +118,11 @@ type MemoryStore struct {
 	now          func() time.Time
 	sequence     uint64
 	subscribers  map[*Subscription]struct{}
-	closed       bool
-	newest       *Entry
+	// streamSubscriberLimit caps len(subscribers); see
+	// SetStreamSubscriberLimit.
+	streamSubscriberLimit int
+	closed                bool
+	newest                *Entry
 
 	// keyIndex orders live keys lexicographically so paged and prefix scans
 	// cost about the page size instead of a full keyspace sort per request (#220).
@@ -157,6 +160,8 @@ func newMemoryStoreWithoutWorker(maxBytes int64) *MemoryStore {
 		maxBytes:    maxBytes,
 		now:         time.Now,
 		subscribers: make(map[*Subscription]struct{}),
+
+		streamSubscriberLimit: DefaultStreamSubscribers,
 	}
 }
 

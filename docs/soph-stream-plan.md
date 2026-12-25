@@ -30,7 +30,7 @@ feature list have been superseded by the implementation and this plan.
 - Subscriber queues and snapshot size are bounded. Slow viewers disconnect;
   writes do not wait for a viewer. `NODE_STREAM=off` disables the endpoint.
   The current root ingress allows two streams per visitor; each node allows
-  eight total. Past the snapshot limits, a snapshot keeps the newest entries
+  `NODE_STREAM_SUBSCRIBERS` in total (32 by default). Past the snapshot limits, a snapshot keeps the newest entries
   and reports the rest as `omitted` (#218).
 
 See the [API stream contract](api.md), [CLI guide](cli.md#local-stream-viewer),
