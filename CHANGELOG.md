@@ -252,6 +252,12 @@
   cluster were never stopped. `main` now waits for the whole shutdown
   sequence before logging "Shutdown complete." and exiting. A second signal
   exits at once. MCP mode already waited.
+- Report an unknown `NODE_LOG_LEVEL` (#177). A value that is not `debug`,
+  `info`, `warn` or `error` (for example `warning`) was ignored without a
+  word and the node logged at its default. It still keeps the default, and
+  now logs one warning that names the value and the level in effect. The
+  level itself is now read and set atomically; it was a plain variable
+  shared by every logging goroutine.
 - Exit on a second signal in MCP mode too (#177). A standalone node already
   exited at once, with status 1, when a second SIGINT or SIGTERM arrived
   during shutdown. An MCP node (`--mcp`) took the first signal and ignored

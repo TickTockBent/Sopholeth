@@ -134,7 +134,7 @@ peer records a node keeps is not bounded.
 | `NODE_MAX_CONNECTIONS` | `1024` | Open connections on the HTTP port, across all clients. Must be positive. |
 | `NODE_MAX_CONNECTIONS_PER_CLIENT` | `256` | Open connections on the HTTP port from one client. Must be positive. |
 | `NODE_TRUST_PROXY` | `false` | Proxies whose forwarding headers are believed: `false`, `true` (loopback and private ranges), or a list of addresses and CIDR prefixes. |
-| `NODE_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`. |
+| `NODE_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`, in any letter case. Any other value keeps the default and logs a warning naming it. |
 | `NODE_STREAM` | Enabled | Set to `off` to disable `/v1/stream`. See [stream limits](api.md#live-stream). |
 | `NODE_STREAM_SUBSCRIBERS` | `32` | `/v1/stream` connections the node serves at once. Must be positive; use `NODE_STREAM=off` to serve none. One client may hold a quarter of them, and never fewer than 2. See [stream limits](#stream-limits). |
 | `NODE_STATE_DIR` | `$HOME/.sopholeth/state` | Persistent service-owned state; HTTPS trust lives in its `discovery/` subdirectory. |
