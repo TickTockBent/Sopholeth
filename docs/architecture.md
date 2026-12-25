@@ -265,6 +265,30 @@ at once, and a refused hello half a second after its goodbye. Ping and pong
 are WebSocket control frames, not gossip messages, and say nothing about who
 the peer is.
 
+A hello must name a node ID: one with an empty ID is closed like a malformed
+hello (code 1003). A connection is one child for its whole life, so further
+hellos on a connection that has already sent one are ignored. A hello that
+names a node ID another connection already holds replaces that connection:
+the newcomer becomes the child and the older connection is closed (code 1000,
+reason `replaced`). The usual cause is a transient that redialed after its
+path to the parent died without a close frame, while the substrate still held
+the dead socket; refusing the newcomer would turn it away from its own parent
+until the heartbeat gave up on the old socket. A node ID is a label the node
+chose, not a credential, so two live nodes started with the same ID displace
+each other in turn, and anyone who can reach `/v1/ws` can displace a child by
+naming it; the displaced transient reattaches. A replacement does not change
+the child count, so it is allowed at capacity. A transient does not make a
+connection its parent if that connection closed, or the substrate said
+goodbye, between the welcome and the end of the handshake; it moves on to
+its next candidate.
+
+A gossip frame names its type on the envelope and again in its payload. A
+node does not send a message type that has no envelope type, and it drops a
+received frame whose two types disagree or whose type it does not know,
+without closing the connection. A send on a closed connection is an error,
+never a silent success; a message still in a child's send queue when its
+connection closes is dropped, and nothing reports it as delivered.
+
 Any transient may attach to a substrate and share topology, whatever enclave
 its hello names. From a child, a substrate accepts topology frames only
 (`PING`, `PONG`, `SYNC`, `SYNC_REQUEST`). It drops a child's `PUT` and `ACK`

@@ -229,6 +229,52 @@
   connection supervisor exits as soon as its connection closes. New tests
   pin it for a malformed hello, an immediate close, a redirected hello, the
   no-hello timeout, and shutdown with each of those pending.
+- Close the remaining WebSocket and tree audit findings (#178). No new
+  setting, message type or wire field.
+  - Hello validation. A hello with an empty node ID was registered as
+    `children[""]`; it is now closed with `1003`, like a hello that does not
+    decode. A hello under a node ID that another connection already holds
+    replaced the map entry and left the older socket open, unmapped and
+    unowned until its peer went away. The newcomer still becomes the child (a
+    transient redialing after a half-open failure is the usual cause, and a
+    node ID is a label, not a credential), and the older connection is now
+    closed with `1000` "replaced" and joined, also by `Stop`. A replacement
+    is allowed at capacity because the child count does not change. A second
+    hello on a connection that is already a child is ignored by
+    `HandleHello` itself: it used to register the one connection under a
+    second node ID, send another welcome and stack another close handler
+    when the caller did not guard against it (`/v1/ws` already did). A hello
+    that arrives on a connection that is already closed registers nothing.
+  - `attach` on the transient side used a temporary goodbye/close handler
+    pair for the handshake and installed a long-lived pair after removing
+    it. A close that landed between the two ran no handler, so the dead
+    connection became the parent and stayed it, with no reattach; a goodbye
+    there lost its alternatives. One pair now serves the whole connection
+    and switches behaviour in the same critical section that sets the
+    parent. A connection that closed after its welcome is never made the
+    parent, and the alternatives of a goodbye that follows the welcome are
+    kept for the reattach loop.
+  - Envelope and payload types. A gossip message of a type with no
+    WebSocket envelope type was sent labelled `put`. `SendGossip` now
+    returns `ws.ErrUnknownMessageType` and sends nothing, and the queued
+    path drops such a message with a warning instead of disconnecting the
+    child. On receive, a frame whose envelope type is unknown, or whose
+    envelope and payload types disagree, or whose payload type is unknown,
+    is dropped before any handler sees it; the connection stays open, as
+    for other malformed frames.
+  - `SendGossip` and `SendAttachment` on a closed connection returned nil.
+    They return `ws.ErrConnectionClosed`. Callers already logged send errors
+    and carried on; fan-out to children queues and never fails a client's
+    write. `QueueGossip` reporting true means queued, not delivered, and
+    nothing counts a queued message as delivered.
+  - Close handlers on the side that called `Close` were told `1006` and an
+    empty reason whatever it closed with. They now get the code and reason
+    passed to `Close` (`Terminate` still reports `1006`). No handler in the
+    tree manager acts on the code. Two test comments that said a socket
+    ending without a close frame reports code 0 are corrected: gorilla
+    reports `1006`.
+  - `/v1/ws` built a new `websocket.Upgrader` for every upgrade request.
+    Handlers without an origin check now share one, with the same settings.
 
 ### Storage
 
