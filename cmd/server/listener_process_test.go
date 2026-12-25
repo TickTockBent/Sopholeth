@@ -216,6 +216,13 @@ type nodeProcess struct {
 // what keeps an MCP node running.
 func startNodeProcess(t *testing.T, binaryPath string, arguments []string, settings ...string) *nodeProcess {
 	t.Helper()
+	return startNodeProcessWithStdout(t, binaryPath, arguments, io.Discard, settings...)
+}
+
+// startNodeProcessWithStdout is startNodeProcess with the node's stdout sent
+// to standardOutput: an MCP node answers there.
+func startNodeProcessWithStdout(t *testing.T, binaryPath string, arguments []string, standardOutput io.Writer, settings ...string) *nodeProcess {
+	t.Helper()
 	command := exec.Command(binaryPath, arguments...)
 	for _, variable := range os.Environ() {
 		if !strings.HasPrefix(variable, "NODE_") {
@@ -229,7 +236,7 @@ func startNodeProcess(t *testing.T, binaryPath string, arguments []string, setti
 		t.Fatalf("stdin pipe: %v", err)
 	}
 	process := &nodeProcess{command: command, stdin: stdin, output: &lockedBuffer{}, exited: make(chan error, 1)}
-	command.Stdout = io.Discard
+	command.Stdout = standardOutput
 	command.Stderr = process.output
 	if err := command.Start(); err != nil {
 		t.Fatalf("start node: %v", err)
