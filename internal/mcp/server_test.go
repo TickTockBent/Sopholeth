@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"sopholeth/internal/buildinfo"
 	"sopholeth/internal/cluster"
 )
 
@@ -89,6 +90,11 @@ func TestInitialize(t *testing.T) {
 	info, ok := result["serverInfo"].(map[string]any)
 	if !ok || info["name"] != "sopholeth" {
 		t.Errorf("unexpected serverInfo: %+v", result["serverInfo"])
+	}
+	// serverInfo carries the build version, the same value `soph version`
+	// prints, not a hardcoded release number (CLO-580).
+	if got := info["version"]; got != buildinfo.Version() || got == "" {
+		t.Errorf("serverInfo.version = %v, want build version %q", got, buildinfo.Version())
 	}
 }
 

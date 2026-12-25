@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"sopholeth/internal/buildinfo"
 	"sopholeth/internal/cluster"
 	"sopholeth/internal/storage"
 )
@@ -227,7 +228,7 @@ func (s *Server) handleInitialize(params json.RawMessage) (any, *rpcError) {
 		},
 		"serverInfo": map[string]any{
 			"name":    "sopholeth",
-			"version": "2.1.0",
+			"version": buildinfo.Version(),
 		},
 	}, nil
 }

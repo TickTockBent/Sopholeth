@@ -4,7 +4,12 @@ WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o server ./cmd/server
+# The build context has no .git, so the version comes from this argument.
+# Left empty, the binary reports "devel".
+ARG VERSION=
+RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo \
+    -ldflags "-X sopholeth/internal/buildinfo.linkedVersion=${VERSION}" \
+    -o server ./cmd/server
 
 FROM alpine:latest
 RUN apk --no-cache add ca-certificates tzdata

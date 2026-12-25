@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"flag"
 	"fmt"
+
+	"sopholeth/internal/buildinfo"
 )
 
 // commandHelp preserves the command's flags for rendering after parsing has
@@ -58,7 +60,7 @@ func (a *app) cmdVersion(args []string) error {
 	if len(pos) != 0 {
 		return usagef("version takes no arguments")
 	}
-	return a.printf("soph (Sopholeth client, development build)\n")
+	return a.printf("soph %s (Sopholeth client)\n", buildinfo.Version())
 }
 
 func (a *app) printf(format string, args ...any) error {

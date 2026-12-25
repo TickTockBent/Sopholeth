@@ -57,6 +57,17 @@
     `0` refused every client request. An invalid `NODE_TRUST_PROXY` entry
     stops the node at startup.
 
+### MCP
+
+- Report the build version in MCP `serverInfo` (CLO-580). `initialize`
+  answered with a hardcoded `2.1.0` from before the rename. The node and
+  `soph version` now read one value from `internal/buildinfo`: the version
+  linked into a release build, else the module version the Go toolchain stamps
+  from the checkout (for example `v0.0.0-20261219190306-351d99a95190`), else
+  `devel`. The Docker image takes it from a `VERSION` build argument, which the
+  publish workflow sets to the release tag or the commit. `soph version`
+  printed "development build" and now prints the same value.
+
 ### Node lifecycle
 
 - Finish shutdown before the process exits (#151). On SIGINT or SIGTERM a
