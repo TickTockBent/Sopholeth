@@ -49,6 +49,23 @@ const (
 	// is the page size of the MCP list_keys walk; defined here as a
 	// storage-level reference constant.
 	MaxScanPageLimit = 1000
+
+	// MaxScanPageVisits caps how many index keys ScanPage visits per hold of
+	// the read lock, counting expired keys it skips as well as keys it
+	// returns (CLO-871). It bounds the hold whatever the limit and whatever
+	// the backlog of expired, unswept keys; the keys returned do not, because
+	// mass expiry is this store's normal load and a page can sit behind any
+	// number of expired keys.
+	//
+	// Two pages: a full page of live keys, and the limit+1 read that
+	// GET /v1/keys makes, still take one hold when nothing expired is in
+	// the way, as they did before, and no hold visits more than twice the
+	// keys such a page always had to. A visit is one index step and one map
+	// lookup. On a store of a million entries a hold of this size measured
+	// about 0.3 ms, against about 0.1 ms for one sweep batch
+	// (DefaultSweepBatch removals), the store's other bounded hold;
+	// BenchmarkScanPageLockHoldOverExpiredBacklog measures it.
+	MaxScanPageVisits = 2 * MaxScanPageLimit
 )
 
 type expiryHeap []*Entry
@@ -394,53 +411,102 @@ func (m *MemoryStore) Range(fn func(key string, ttl int) bool) {
 
 // ScanPage returns at most limit non-expired keys in lexicographic order,
 // starting strictly after cursor (or from the beginning when cursor is empty)
-// and restricted to keys sharing prefix.
-// If limit <= 0, all matching keys are returned without bound (#220).
-// If limit > 0, at most limit keys are returned.
+// and restricted to keys sharing prefix. If limit <= 0, all matching keys are
+// returned (#220). A result shorter than a positive limit means the range has
+// no further key.
+//
+// The walk visits at most MaxScanPageVisits index keys per hold of the read
+// lock, then frees the lock and goes on after the last key it visited
+// (CLO-871). Expired keys that are not swept yet are visited and skipped, so
+// without that bound one call held the lock for a whole backlog of them.
+// A call is therefore not one moment of the store, the same as a listing
+// over several pages is not: a key written, overwritten or expired during
+// the call may or may not be returned, and expiry is judged against the
+// clock at each hold. Three things hold whatever happens between holds: the
+// keys come back in strictly increasing order, no key comes back twice, and
+// a key that is in range and live for the whole call is returned.
 func (m *MemoryStore) ScanPage(prefix, cursor string, limit int) []string {
+	walk := newScanPageWalk(prefix, cursor, limit)
+	for !walk.finished {
+		m.scanPageHold(walk)
+	}
+	return walk.keys
+}
+
+// scanPageWalk is one ScanPage call's position between holds of the read
+// lock.
+type scanPageWalk struct {
+	prefix string
+	// rangeEnd is the first key past the prefix range; empty means the
+	// range runs to the end of the index.
+	rangeEnd string
+	limit    int
+	// The next hold starts at resumeKey when resumeInclusive is set, and
+	// strictly after it otherwise.
+	resumeKey       string
+	resumeInclusive bool
+	keys            []string
+	finished        bool
+}
+
+func newScanPageWalk(prefix, cursor string, limit int) *scanPageWalk {
+	walk := &scanPageWalk{prefix: prefix, rangeEnd: prefixUpperBound(prefix), limit: limit}
+	if cursor == "" || cursor < prefix {
+		// Every key with the prefix sorts at or after the prefix itself.
+		walk.resumeKey, walk.resumeInclusive = prefix, true
+	} else {
+		walk.resumeKey, walk.resumeInclusive = cursor, false
+	}
+	if limit > 0 {
+		walk.keys = make([]string, 0, limit)
+	}
+	return walk
+}
+
+// scanPageHold advances walk under one hold of the read lock, visiting at
+// most MaxScanPageVisits index keys. It leaves walk.finished set when the
+// walk has its limit of keys or has reached the end of its range.
+//
+// The resume point is a key, not a position in the index. walkFrom seeks by
+// comparing keys and does not need its start key to be present, so the next
+// hold finds the right place even if the last key visited was swept in
+// between, and "strictly after" keeps that key from being returned twice.
+func (m *MemoryStore) scanPageHold(walk *scanPageWalk) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 
 	now := m.now()
-	stop := prefixUpperBound(prefix)
-
-	var keys []string
-	if limit > 0 {
-		keys = make([]string, 0, limit)
-	}
-
-	collect := func(key string) bool {
-		if stop != "" && key >= stop {
-			return false // past the prefix range
+	visited := 0
+	stoppedAtVisitBound := false
+	m.keyIndex.walkFrom(walk.resumeKey, walk.resumeInclusive, func(key string) bool {
+		if walk.rangeEnd != "" && key >= walk.rangeEnd {
+			walk.finished = true // past the prefix range
+			return false
 		}
-		if !strings.HasPrefix(key, prefix) {
+		if visited >= MaxScanPageVisits {
+			stoppedAtVisitBound = true
+			return false
+		}
+		visited++
+		walk.resumeKey, walk.resumeInclusive = key, false
+
+		if !strings.HasPrefix(key, walk.prefix) {
 			return true
 		}
 		entry, exists := m.data[key]
 		if !exists || !now.Before(entry.ExpiresAt) {
 			return true
 		}
-		keys = append(keys, key)
-		if limit > 0 && len(keys) >= limit {
+		walk.keys = append(walk.keys, key)
+		if walk.limit > 0 && len(walk.keys) >= walk.limit {
+			walk.finished = true
 			return false
 		}
 		return true
+	})
+	if !stoppedAtVisitBound {
+		walk.finished = true // limit reached, range ended, or index ended
 	}
-
-	// Seeking optimization: jump directly to max(cursor, prefix)
-	if cursor != "" {
-		if prefix != "" && cursor < prefix {
-			m.keyIndex.walkFrom(prefix, true, collect)
-		} else {
-			m.keyIndex.walkFrom(cursor, false, collect)
-		}
-	} else if prefix != "" {
-		m.keyIndex.walkFrom(prefix, true, collect)
-	} else {
-		m.keyIndex.walkWhile(collect)
-	}
-
-	return keys
 }
 
 func prefixUpperBound(prefix string) string {

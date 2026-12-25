@@ -2,6 +2,7 @@ package storage
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -74,9 +75,11 @@ func BenchmarkSweepExpired(b *testing.B) {
 // the whole keyspace over and over (#220, #280). "paged" lists the way
 // GET /v1/keys without a limit and MCP list_keys do: in pages of
 // MaxScanPageLimit, with the read lock free between pages, so a write waits
-// for at most one page. "single-lock-hold" lists with one unbounded ScanPage
-// call, so a write waits for what is left of a whole walk. The gap between
-// the two grows with the keyspace.
+// for at most one page. "one-unbounded-call" lists with a single ScanPage
+// call without a limit. That call used to be one lock hold over the whole
+// keyspace, so a write waited for what was left of the walk; since CLO-871
+// it frees the lock every MaxScanPageVisits keys, and a write waits for one
+// such hold whatever the size of the keyspace.
 func BenchmarkPutDuringKeyListing(b *testing.B) {
 	const storedKeys = 100000
 	listings := []struct {
@@ -94,7 +97,7 @@ func BenchmarkPutDuringKeyListing(b *testing.B) {
 				cursor = page[len(page)-1]
 			}
 		}},
-		{name: "single-lock-hold", listEverything: func(store *MemoryStore) int {
+		{name: "one-unbounded-call", listEverything: func(store *MemoryStore) int {
 			return len(store.ScanPage("", "", 0))
 		}},
 	}
@@ -139,6 +142,68 @@ func BenchmarkPutDuringKeyListing(b *testing.B) {
 			b.StopTimer()
 			close(stopListing)
 			listerGroup.Wait()
+		})
+	}
+}
+
+// BenchmarkScanPageLockHoldOverExpiredBacklog measures a page of one live
+// key that sits behind a backlog of expired, unswept keys (CLO-871). The
+// whole call grows with the backlog, because every expired key in the way is
+// visited. A writer waits for one hold of the read lock, not for the call:
+// a hold visits at most MaxScanPageVisits keys whatever the backlog.
+// "median-hold-ns" is the middle hold of all calls and "longest-hold-ns" the
+// longest one; the longest also catches every time the scheduler or the
+// collector paused the benchmark inside a hold, so read it on a quiet
+// machine. "holds" is the number of lock holds per call. A hold is timed
+// from the clock read that starts it to the clock read that starts the next
+// one, or to the return of the call.
+func BenchmarkScanPageLockHoldOverExpiredBacklog(b *testing.B) {
+	for _, backlogEntries := range []int{1000, 10000, 100000} {
+		b.Run(fmt.Sprintf("expired=%d", backlogEntries), func(b *testing.B) {
+			store := newMemoryStoreWithoutWorker(0)
+			fakeNow := time.Unix(1000000000, 0)
+			var holdStarts []time.Time
+			timeHolds := false
+			store.now = func() time.Time {
+				if timeHolds {
+					holdStarts = append(holdStarts, time.Now())
+				}
+				return fakeNow
+			}
+			for index := 0; index < backlogEntries; index++ {
+				if err := store.Put(fmt.Sprintf("backlog-%07d", index), nil, time.Second); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if err := store.Put("live", nil, time.Hour); err != nil {
+				b.Fatal(err)
+			}
+			fakeNow = fakeNow.Add(2 * time.Second)
+			timeHolds = true
+
+			var holdTimes []time.Duration
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				holdStarts = holdStarts[:0]
+				page := store.ScanPage("", "", 1)
+				callReturned := time.Now()
+				if len(page) != 1 {
+					b.Fatalf("ScanPage returned %d keys, want the one live key", len(page))
+				}
+				for holdIndex, holdStart := range holdStarts {
+					holdEnd := callReturned
+					if holdIndex+1 < len(holdStarts) {
+						holdEnd = holdStarts[holdIndex+1]
+					}
+					holdTimes = append(holdTimes, holdEnd.Sub(holdStart))
+				}
+			}
+			b.StopTimer()
+			slices.Sort(holdTimes)
+			b.ReportMetric(float64(holdTimes[len(holdTimes)/2].Nanoseconds()), "median-hold-ns")
+			b.ReportMetric(float64(holdTimes[len(holdTimes)-1].Nanoseconds()), "longest-hold-ns")
+			b.ReportMetric(float64(len(holdTimes))/float64(b.N), "holds")
 		})
 	}
 }
