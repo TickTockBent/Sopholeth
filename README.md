@@ -108,8 +108,9 @@ Use the absolute path to the locally built binary in your MCP client:
 ```
 
 MCP mode embeds the same node, with an OS-assigned HTTP port and logs on
-stderr. It also opens an HTTP listener on all interfaces; stdio is the agent
-interface, not a network isolation boundary.
+stderr. It also opens an HTTP listener, on `127.0.0.1` only unless
+`NODE_ADDRESS` or `NODE_HTTP_ORIGIN` advertises a non-loopback address; stdio
+is the agent interface, and any local process can still reach the listener.
 
 The tools are `store`, `retrieve`, `exists`,
 and `list_keys`. Set `NODE_PEERS` to a comma-separated list of
