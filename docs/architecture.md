@@ -216,6 +216,21 @@ names a different ID, so a process that restarted under a new ID, or a node
 advertising someone else's address, cannot answer for the old record. An ACK
 addressed elsewhere is rejected the same way and never counted.
 
+A `PING` the peer refuses with `429` is neither a pass nor a failure. A node
+answers that way when the sender is over its
+[peer rate limit](configuration.md#peer-gossip-and-bootstrap), so the answer
+means the peer is busy with this node's own gossip, not gone: evicting it
+would remove a healthy peer exactly when it is under load. The round is
+skipped for that peer. Its failure count stays where it was, since a `429`
+does not show which ID answers at the address and only a matched `PONG`
+clears the count. A failure already counted stays counted, and a `PING` that
+was delivered in the round before and never answered is still counted in a
+rate-limited round. So a peer that answers `429` in every round is never
+evicted for it and never verified by it. Any other refusal (a `500`, a `503`,
+a timeout, a refused connection) is a failure as before. A `PONG` that the
+pinging node's own limit refuses is not seen by the pinger, which counts the
+`PING` as unanswered.
+
 A matched `PONG` shows which ID answers at that address. Any other ID in the
 peer table with the same address is stale, usually the ID the same process
 had before a restart, and is retired at once

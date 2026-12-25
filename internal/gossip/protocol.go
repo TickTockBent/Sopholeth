@@ -157,6 +157,7 @@ const (
 // A health check passes only when the peer answers with a PONG that names
 // the PING's MessageID (#213). A PING that was delivered but not answered by
 // the next round counts as a failure, as does a PING that could not be sent.
+// A PING the peer refused with 429 is neither: see pingPeer (CLO-874).
 const MaxPingFailures = 3
 
 // FanoutThreshold is the enclave peer count above which gossip switches from
@@ -712,6 +713,15 @@ func (p *Protocol) pingPeers(ctx context.Context) {
 
 // pingPeer sends one health-check PING to peer and reports whether the peer
 // has now reached MaxPingFailures and should be evicted.
+//
+// A PING refused with 429 (ErrPeerRateLimited) is no check at all (CLO-874).
+// The peer's address answered, so the send is not counted as a failure: a
+// peer that refuses this node's gossip because it is busy must not be
+// evicted for it. But a 429 is not a PONG either, and does not show which ID
+// answers at that address, so the failure counter is left as it is and only
+// a matched PONG resets it (#213). The probe is withdrawn, so the next round
+// does not count it as unanswered. A failure already owed for the previous
+// round's unanswered PING is still counted and can still evict.
 func (p *Protocol) pingPeer(ctx context.Context, peer *Node) bool {
 	ping := &Message{
 		Type:      MessageTypePing,
@@ -748,29 +758,38 @@ func (p *Protocol) pingPeer(ctx context.Context, peer *Node) bool {
 		return false
 	}
 
+	// A rate-limited PING was not delivered, and is not a failed send.
+	rateLimited := errors.Is(sendErr, ErrPeerRateLimited)
+	sendFailed := sendErr != nil && !rateLimited
+
 	p.peersMutex.Lock()
 	if p.peers[peer.ID] == nil {
 		p.peersMutex.Unlock()
 		return false // retired or evicted while the PING was in flight
 	}
 	if sendErr != nil {
+		// No PONG can answer a PING that was not delivered.
 		if p.pendingProbes[peer.ID] == ping.MessageID {
 			delete(p.pendingProbes, peer.ID)
 		}
-		if !previousUnanswered {
+		if sendFailed && !previousUnanswered {
 			p.peerFailures[peer.ID]++
 		}
 	}
 	failures := p.peerFailures[peer.ID]
 	p.peersMutex.Unlock()
 
-	if !previousUnanswered && sendErr == nil {
+	if rateLimited {
+		logging.Debug("[%s] Ping to peer %s was rate limited; not counted as a health check (%d/%d): %v",
+			p.localNode.ID, peer.ID, failures, MaxPingFailures, sendErr)
+	}
+	if !previousUnanswered && !sendFailed {
 		return false
 	}
 	if p.metrics != nil {
 		p.metrics.pingFailures.Inc()
 	}
-	if sendErr != nil {
+	if sendFailed {
 		logging.Warn("[%s] Ping failed for peer %s (%d/%d): %v",
 			p.localNode.ID, peer.ID, failures, MaxPingFailures, sendErr)
 	} else {

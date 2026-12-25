@@ -646,6 +646,20 @@
     others reach and this node cannot is re-learned once per interval and
     evicted again three rounds later while the fault lasts. See
     [re-learning an evicted peer](docs/architecture.md#re-learning-an-evicted-peer).
+- Stop counting a rate-limited `PING` as a failed health check (CLO-874). A
+  node answers `/v1/gossip/message` with `429` when one sender is over the
+  per-sender peer limit, and the sender counted a `PING` refused that way as
+  a failure, like a `PING` that could not be sent. Three such rounds evicted
+  a peer that had just answered, and after one the peer was already left out
+  of `SYNC_REQUEST` answers. A `429` on a `PING` now skips the round for that
+  peer: no failure is counted, and the failure count is not cleared either,
+  because a `429` does not show which ID answers at the address; only a
+  matched `PONG` clears it (#213). A failure counted earlier stays, and a
+  `PING` delivered in the previous round and never answered is still counted.
+  Any other refusal, a timeout or a refused connection is a failure as
+  before. Sends of `PUT`, `ACK`, `PONG` and `SYNC` are unchanged: a refused
+  one is logged and lost, not retried. No new message type, wire field or
+  setting. See [peer health](docs/architecture.md#peer-health).
 - Stop answering peers inline on the gossip handler (CLO-718). A `PING`'s
   `PONG` and the `SYNC` announcements that answer a `SYNC_REQUEST` are now
   queued on the bounded send dispatcher, like PUTs and ACKs. Before, a
