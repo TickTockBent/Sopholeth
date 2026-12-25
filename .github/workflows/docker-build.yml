@@ -193,10 +193,6 @@ jobs:
         context: .
         file: ./Dockerfile
         push: true
-        # Reported by the node's MCP serverInfo: the release tag, or the
-        # commit for main builds. The build context has no .git to read.
-        build-args: |
-          VERSION=${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
         tags: ${{ steps.meta.outputs.tags }}
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha

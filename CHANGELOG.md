@@ -64,9 +64,9 @@
   `soph version` now read one value from `internal/buildinfo`: the version
   linked into a release build, else the module version the Go toolchain stamps
   from the checkout (for example `v0.0.0-20261219190306-351d99a95190`), else
-  `devel`. The Docker image takes it from a `VERSION` build argument, which the
-  publish workflow sets to the release tag or the commit. `soph version`
-  printed "development build" and now prints the same value.
+  `devel`. The Docker image takes it from an optional `VERSION` build argument
+  and reports `devel` without one; the publish workflow does not pass it yet.
+  `soph version` printed "development build" and now prints the same value.
 - Negotiate only the MCP revisions the server implements (#132). `initialize`
   echoed back any `protocolVersion` the client sent. It now answers with the
   requested version for `2024-11-05`, `2025-03-26`, `2025-06-18` and
