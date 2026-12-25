@@ -761,21 +761,25 @@ func toInt(v any) (int, error) {
 	}
 }
 
-// newKey returns a UUID-shaped hex string. It's not a strict RFC 4122 UUID —
-// keys are opaque to the system — but the format is familiar and
-// collision-resistant for the per-agent scratchpad use case.
+// newKey returns a UUID-shaped hex string of 128 random bits. It's not a
+// strict RFC 4122 UUID — keys are opaque to the system — but the format is
+// familiar and collision-resistant for the per-agent scratchpad use case.
+//
+// There is no clock-based fallback: two keyless writes in one clock tick
+// would share a key, and the second would silently overwrite the first.
+// Since Go 1.24 crypto/rand.Read never returns an error (it crashes the
+// process itself if the source fails), so the panic only documents the
+// contract in case that ever changes.
 func newKey() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		// crypto/rand failure is fatal for any security-adjacent code path,
-		// but here it would just degrade to time-based fallback.
-		return fmt.Sprintf("k-%d", time.Now().UnixNano())
+	var randomBytes [16]byte
+	if _, err := rand.Read(randomBytes[:]); err != nil {
+		panic(fmt.Sprintf("mcp: crypto/rand failed generating a key: %v", err))
 	}
 	return fmt.Sprintf("%s-%s-%s-%s-%s",
-		hex.EncodeToString(b[0:4]),
-		hex.EncodeToString(b[4:6]),
-		hex.EncodeToString(b[6:8]),
-		hex.EncodeToString(b[8:10]),
-		hex.EncodeToString(b[10:16]),
+		hex.EncodeToString(randomBytes[0:4]),
+		hex.EncodeToString(randomBytes[4:6]),
+		hex.EncodeToString(randomBytes[6:8]),
+		hex.EncodeToString(randomBytes[8:10]),
+		hex.EncodeToString(randomBytes[10:16]),
 	)
 }

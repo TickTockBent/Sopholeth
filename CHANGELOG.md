@@ -202,6 +202,14 @@
 
 ### Node lifecycle
 
+- Generate node IDs and keys from random bytes only (CLO-395). A node started
+  without `NODE_ID` took `node-<nanosecond clock>`, so two nodes started in
+  the same clock tick shared an ID; it now takes `node-` and 16 random hex
+  characters. Keyless `soph put` and MCP `store` already made random
+  UUID-shaped keys, with a fallback to `k-<nanosecond clock>` if the random
+  source failed; that fallback is removed, since two keyless writes in one
+  tick would have shared a key and the second would have overwritten the
+  first. Nothing changes on the wire.
 - Bind the HTTP listener before anything reads its port, and bind loopback
   only in MCP mode (#158, #126). The node built its cluster node, sent its
   bootstrap requests and built the tree manager with the configured
