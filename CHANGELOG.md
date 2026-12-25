@@ -94,6 +94,23 @@
   already answered that way, but the only test decoded the body into a
   slice, which reads `null` and `[]` alike. The new test compares the body,
   with and without `limit` and `prefix`.
+- Refuse at startup value and key limits whose writes cannot be replicated
+  (#214). `NODE_MAX_VALUE_BYTES` could be raised up to the 10 MiB request
+  ceiling, and a client value travels raw while every replication path
+  carries it as base64 in a gossip message, a third larger. With an 8 MiB
+  cap a node stored an 8 MiB value and answered `202`, its peer answered
+  `413` to the 11.2 MB gossip body, and an attached WebSocket child dropped
+  the connection, so the value existed on one node only. The node now checks
+  that the largest gossip message its limits admit, plus the 256-byte
+  WebSocket envelope, fits the fixed 10 MiB ceiling on HTTP request bodies
+  and WebSocket messages, and otherwise stops with `Invalid write limits`,
+  naming both settings and the largest value limit that fits. With the
+  default 1 KiB keys that is 7,848,480 bytes (about 7.48 MiB). Nothing is
+  clamped and there is no new setting. The defaults and any cap up to that
+  figure behave as before; tests write an at-cap value through the
+  production router at the default cap and at 7,848,480 bytes and read it
+  back from a peer (HTTP gossip) and a WebSocket child. See
+  [storage and replication](docs/configuration.md#storage-and-replication).
 - Size the `/v1/gossip/message` body limit from the value and key limits
   (#177). The path read up to the node's 10 MiB request ceiling whatever
   `NODE_MAX_VALUE_BYTES` was, so a body a hundred times larger than any
@@ -499,6 +516,35 @@
 
 ### Replication
 
+- Add tests that fail when the opacity or local-lifetime contract is broken
+  (#183). No node behaviour changes; the tests found no violation.
+  - A canary test writes values that each carry a random marker through
+    `/v1/data`, HTTP gossip, a WebSocket attachment and the MCP `store`
+    tool, and drives the paths that produce output: accepted, overwritten,
+    over the cap, malformed, duplicate, addressed elsewhere, a full store,
+    a write without quorum, frames a child sends up the pipe. It captures
+    every log line at debug level, the metrics text, `/v1/status`,
+    `/v1/topology`, `/v1/keys`, every refusal's response and every MCP
+    result, and fails if a marker appears in any of them, raw, as hex or as
+    base64. A value may appear only where the API returns one: the `GET`
+    body, the stream's `payload` preview and the MCP `retrieve` result,
+    each of which the test checks does carry it. Keys and peer addresses in
+    logs and responses are not treated as leaks.
+  - Values with NUL bytes, invalid UTF-8, every byte value, and JSON, HTML,
+    base64 and event-stream lookalikes come back byte for byte, as
+    `application/octet-stream`, from the node written to, from a peer
+    reached by HTTP gossip and from a node reached only through a WebSocket
+    attachment.
+  - Local lifetimes: on an injected store clock a value is served until
+    exactly one TTL after the store accepted it and not at that instant, an
+    overwrite replaces the deadline whether the new one is later or
+    earlier, and reads never move it. A replica whose writer's clock is an
+    hour slow or fast still holds the value for the whole TTL from its own
+    accept. Two nodes that receive the same write and overwrite at
+    different moments keep different deadlines. A node that joins after a
+    write does not receive it and does receive later writes. The router
+    refuses `DELETE` and every TTL-extension-shaped request and leaves the
+    value and its lifetime as the one `PUT` left them.
 - Refuse peer messages with out-of-bounds identifiers or peer records, and
   PUTs without a message ID or key (#177). Key, value and TTL were already
   limited on peer writes; the rest of a message was limited only by the

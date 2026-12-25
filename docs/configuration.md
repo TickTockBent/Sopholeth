@@ -74,7 +74,7 @@ peer override.
 | `NODE_REPLICATION` | `3` | Factor used to calculate the dynamic quorum threshold. |
 | `NODE_MIN_TTL` | `300` | Local TTL floor for client and peer writes, in seconds; normalized to at least 300. |
 | `NODE_MAX_TTL` | `86400` | Local TTL ceiling for client and peer writes, in seconds. |
-| `NODE_MAX_VALUE_BYTES` | `102400` | Maximum decoded value size (100 KiB); larger writes return `413`. |
+| `NODE_MAX_VALUE_BYTES` | `102400` | Maximum decoded value size (100 KiB); larger writes return `413`. At most `7848480` (about 7.48 MiB) with the default key limit; see below. |
 | `NODE_MAX_KEY_BYTES` | `1024` | Maximum decoded key size in bytes (1 KiB); longer write keys return `413`. |
 | `NODE_WRITE_TIMEOUT` | `5` | Quorum wait in seconds; expiration normally produces `202`. |
 | `NODE_MAX_STORAGE_MB` | `0` | Store capacity in MiB, counting each entry's key bytes, value bytes, and a fixed 256 bytes; `0` is unlimited. Full stores reject writes with `507`. |
@@ -100,9 +100,32 @@ without being parsed and counted in `http_oversized_requests_total`.
 caps, also raise the body limit of any proxy in front of the node to at least
 the gossip figure.
 
-The node also retains a 10 MiB envelope ceiling on HTTP request bodies and on
-inbound WebSocket messages (#154); raising value caps into that range needs
-additional transport work (#214).
+The node also has a fixed 10 MiB (10,485,760 bytes) ceiling on one HTTP
+request body and on one inbound WebSocket message (#154). A client sends a
+value raw, but every path that replicates it carries it as base64 inside a
+gossip message: an HTTP gossip body to peers, and the same message in a
+256-byte envelope to WebSocket children. A value the client path accepts
+must fit those too, or the node would store a write it can never replicate
+and answer `202` for it. So the largest gossip message the caps admit (the
+figure above) plus the 256-byte WebSocket envelope must fit the ceiling, and
+a node whose caps do not fit refuses to start (#214):
+
+```text
+Invalid write limits: NODE_MAX_VALUE_BYTES=8388608 with NODE_MAX_KEY_BYTES=1024 cannot be replicated: ...; with this key limit the largest NODE_MAX_VALUE_BYTES is 7848480
+```
+
+With the default 1 KiB key limit the largest usable `NODE_MAX_VALUE_BYTES` is
+7,848,480 bytes (about 7.48 MiB): 10,485,760 less the envelope (256), the
+escaped key (6,144), the escaped message ID (6,528) and the rest of the
+message (8,192) leaves 10,464,640 bytes of base64, which carries three
+quarters of that. Each byte added to `NODE_MAX_KEY_BYTES` lowers the figure
+by nine bytes. Nothing is clamped: the node starts with the caps it was
+given or not at all. The ceiling itself is not configurable. A value at the
+cap is replicated to peers and to WebSocket children; a test writes one at
+the default cap and at 7,848,480 through the production router. The check
+covers this node's own caps only: a peer with lower caps still refuses what
+it would not store, and a proxy in front of a peer needs the body limit
+described above.
 
 Capacity counts, for every entry the store holds, its key bytes, its value
 bytes, and a fixed 256 bytes for the entry's own bookkeeping (#217). The 256
@@ -433,8 +456,11 @@ is not configurable. `NODE_MAX_VALUE_BYTES` applies separately, to the decoded
 times its decoded size, so a value at the default 100 KiB limit needs at most
 about 600 KiB of message and always fits. If `NODE_MAX_VALUE_BYTES` is raised,
 values up to about 1.6 MiB fit however they are escaped and values that need
-little escaping fit up to nearly 10 MiB; a larger `store` is refused by the
-message limit, as a larger HTTP `PUT` is by the body limit.
+little escaping fit up to the largest value limit a node starts with (about
+7.48 MiB with the default key limit; see
+[storage and replication](#storage-and-replication)). A `store` whose
+escaped message is longer is refused by the message limit and nothing is
+stored.
 
 MCP mode still starts an HTTP listener, which other nodes use to replicate to
 it. With the defaults it listens on `127.0.0.1` only and advertises
