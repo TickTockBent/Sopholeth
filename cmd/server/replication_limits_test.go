@@ -146,6 +146,13 @@ func (routerNode *routerNode) waitForPeerCount(t *testing.T, wantPeers int) {
 // status and response body. The key is percent-encoded as one path segment.
 func (routerNode *routerNode) put(t *testing.T, key string, value []byte) (int, string) {
 	t.Helper()
+	status, _, responseBody := routerNode.putWithResponse(t, key, value)
+	return status, responseBody
+}
+
+// putWithResponse is put that also returns the response headers.
+func (routerNode *routerNode) putWithResponse(t *testing.T, key string, value []byte) (int, http.Header, string) {
+	t.Helper()
 	request, err := http.NewRequest(http.MethodPut, routerNode.httpServer.URL+"/v1/data/"+url.PathEscape(key), bytes.NewReader(value))
 	if err != nil {
 		t.Fatalf("new PUT request: %v", err)
@@ -157,7 +164,7 @@ func (routerNode *routerNode) put(t *testing.T, key string, value []byte) (int, 
 	}
 	defer response.Body.Close()
 	responseBody, _ := io.ReadAll(response.Body)
-	return response.StatusCode, string(responseBody)
+	return response.StatusCode, response.Header, string(responseBody)
 }
 
 // get reads key through the node's listener.
