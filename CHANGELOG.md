@@ -251,6 +251,12 @@
 
 ### Node lifecycle
 
+- Register for shutdown signals before the node logs that it is online
+  (CLO-879). The node logged `Node online.` and registered for SIGINT and
+  SIGTERM a few steps later, so a signal sent as soon as that line appeared
+  could end the process at once, with no shutdown. A signal received from
+  that line on now waits until the handler starts and begins a normal
+  shutdown. A signal earlier in startup still ends the process at once.
 - Generate node IDs and keys from random bytes only (CLO-395). A node started
   without `NODE_ID` took `node-<nanosecond clock>`, so two nodes started in
   the same clock tick shared an ID; it now takes `node-` and 16 random hex
