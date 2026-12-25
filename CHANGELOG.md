@@ -52,6 +52,20 @@
   `http_suspicious_requests_total` metric goes with it. Browsers have removed
   the filter `X-XSS-Protection` controlled; the `Content-Security-Policy`
   header stays.
+- Limit peer gossip and bootstrap requests per sender (CLO-833).
+  `/v1/gossip/message` and `/v1/bootstrap` passed no rate limit, so a write
+  arriving as gossip was counted against neither the per-client limit nor
+  the node-wide limit. Each sender (IPv4 address or IPv6 `/64`, as for
+  clients) now gets twice `NODE_GLOBAL_RATE_LIMIT` requests per second on
+  these paths, 4,000 by default, with a burst of twice that. There is no new
+  setting. The peer limit is separate state: gossip uses none of a sender's
+  client allowance or of the node-wide limit, and client requests use none
+  of the peer allowance. Over the limit a request is answered `429` with
+  `Retry-After: 1` and counted in `http_peer_rate_limited_requests_total`.
+  The size covers what one peer legitimately sends another while nodes do
+  not forward each other's writes (up to 10 replication peers) and peers
+  have similar limits; peers that share one address share one allowance. See
+  [peer gossip and bootstrap](docs/configuration.md#peer-gossip-and-bootstrap).
 - Bound header, body, response and idle time and cap connections on the node
   HTTP server (#219). The server set no timeouts and accepted any number of
   connections, so a client could hold connections open indefinitely by

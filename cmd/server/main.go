@@ -47,6 +47,22 @@ const (
 	// second, across all clients) for rate-limited endpoints. It bounds what
 	// a client can get by spreading requests over many addresses (#221).
 	defaultGlobalRateLimit = 2000
+	// peerRateLimitMultiple sets the per-sender limit on the peer endpoints
+	// (gossip and bootstrap) as a multiple of the node-wide ceiling
+	// (CLO-833). While the enclave is small enough that nodes do not forward
+	// each other's writes (gossip.FanoutThreshold peers or fewer), one peer
+	// sends this node at most:
+	//   - a PUT for each client write it accepted: at most its own node-wide
+	//     ceiling per second, since the write arrived through that ceiling;
+	//   - an ACK for each write this node originated: at most this node's
+	//     ceiling per second, one ACK per peer per write;
+	//   - PING, PONG and SYNC messages: a few per 30 seconds.
+	// With the same ceiling on both nodes that is under twice the ceiling.
+	// A larger enclave forwards: each peer then also relays other nodes'
+	// writes, to about ceil(sqrt(peers)) times the ceiling when every node is
+	// at its ceiling at once, and this multiple no longer covers that case.
+	// See docs/configuration.md#rate-limits.
+	peerRateLimitMultiple = 2
 )
 
 // omegaLastRefreshGauge records the unix timestamp of the most recent
@@ -135,6 +151,7 @@ func main() {
 	if globalRateLimit <= 0 {
 		log.Fatalf("NODE_GLOBAL_RATE_LIMIT must be a positive number of requests per second, got %d", globalRateLimit)
 	}
+	peerRateLimit := globalRateLimit * peerRateLimitMultiple
 	maxConnections := envInt("NODE_MAX_CONNECTIONS", node.DefaultMaxConnections)
 	if maxConnections <= 0 {
 		log.Fatalf("NODE_MAX_CONNECTIONS must be a positive number of connections, got %d", maxConnections)
@@ -316,6 +333,8 @@ func main() {
 			GlobalRate:     globalRateLimit,
 			GlobalBurst:    globalRateLimit * 2,
 		},
+		PeerRate:  peerRateLimit,
+		PeerBurst: peerRateLimit * 2,
 		// One bound for both planes: an HTTP request body and a WebSocket
 		// frame are capped at the same size (#154).
 		MaxRequestSize: ws.MaxFrameBytes,
@@ -333,7 +352,7 @@ func main() {
 	} else {
 		logging.Info("  Gossip authentication: none (open mode)")
 	}
-	logging.Info("  Rate limit: %d/s per client, %d/s per node. Trusted proxies: %s", rateLimit, globalRateLimit, trustedProxies)
+	logging.Info("  Rate limit: %d/s per client, %d/s per node, %d/s per peer sender (gossip and bootstrap). Trusted proxies: %s", rateLimit, globalRateLimit, peerRateLimit, trustedProxies)
 	logging.Info("  Connections: %d per client, %d per node", maxConnectionsPerClient, maxConnections)
 	if pprofEnabled {
 		logging.Info("  pprof: enabled on %s (do not expose in untrusted environments)", pprofAddr)

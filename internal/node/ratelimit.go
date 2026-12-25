@@ -65,9 +65,13 @@ func (parameters gcra) next(tatNanos, nowNanos int64) (int64, bool) {
 // only loosen a limit, never deny a request. The global ceiling bounds what
 // any number of fresh buckets can admit together, and it is a single atomic
 // value, not a lock.
+//
+// A limiter built with NoGlobalLimit has no ceiling: it only limits each
+// client. The peer endpoints use one, kept apart from the client limiter.
 type RateLimiter struct {
-	perClient gcra
-	global    gcra
+	perClient     gcra
+	global        gcra
+	noGlobalLimit bool
 
 	globalTATNanos atomic.Int64
 
@@ -90,13 +94,16 @@ type clientBucket struct {
 	tatNanos int64
 }
 
-// RateLimiterConfig configures a RateLimiter. All values must be positive.
+// RateLimiterConfig configures a RateLimiter. Rates and bursts must be
+// positive, except that GlobalRate and GlobalBurst are ignored when
+// NoGlobalLimit is set.
 type RateLimiterConfig struct {
 	PerClientRate  int // requests per second per client
 	PerClientBurst int
 	GlobalRate     int // requests per second across all clients
 	GlobalBurst    int
-	MaxBuckets     int // 0 means DefaultRateLimitBuckets
+	NoGlobalLimit  bool // limit each client only; Allow never returns LimitGlobal
+	MaxBuckets     int  // 0 means DefaultRateLimitBuckets
 }
 
 func NewRateLimiter(config RateLimiterConfig) *RateLimiter {
@@ -107,7 +114,10 @@ func NewRateLimiter(config RateLimiterConfig) *RateLimiter {
 // newRateLimiter takes the clock (monotonic nanoseconds) so tests can
 // control time.
 func newRateLimiter(config RateLimiterConfig, nowNanos func() int64) *RateLimiter {
-	if config.PerClientRate <= 0 || config.PerClientBurst <= 0 || config.GlobalRate <= 0 || config.GlobalBurst <= 0 {
+	if config.PerClientRate <= 0 || config.PerClientBurst <= 0 {
+		panic("node: rate limiter rates and bursts must be positive")
+	}
+	if !config.NoGlobalLimit && (config.GlobalRate <= 0 || config.GlobalBurst <= 0) {
 		panic("node: rate limiter rates and bursts must be positive")
 	}
 	maxBuckets := config.MaxBuckets
@@ -117,11 +127,14 @@ func newRateLimiter(config RateLimiterConfig, nowNanos func() int64) *RateLimite
 	shardCapacity := (maxBuckets + rateLimitShardCount - 1) / rateLimitShardCount
 
 	limiter := &RateLimiter{
-		perClient: newGCRA(config.PerClientRate, config.PerClientBurst),
-		global:    newGCRA(config.GlobalRate, config.GlobalBurst),
-		hashSeed:  maphash.MakeSeed(),
-		nowNanos:  nowNanos,
-		stopSweep: make(chan struct{}),
+		perClient:     newGCRA(config.PerClientRate, config.PerClientBurst),
+		noGlobalLimit: config.NoGlobalLimit,
+		hashSeed:      maphash.MakeSeed(),
+		nowNanos:      nowNanos,
+		stopSweep:     make(chan struct{}),
+	}
+	if !config.NoGlobalLimit {
+		limiter.global = newGCRA(config.GlobalRate, config.GlobalBurst)
 	}
 	for shardIndex := range limiter.shards {
 		limiter.shards[shardIndex].entries = make(map[netip.Prefix]*list.Element)
@@ -150,7 +163,7 @@ func (limiter *RateLimiter) Allow(clientAddr netip.Addr) LimitResult {
 	if !limiter.allowClient(rateLimitKey(clientAddr), nowNanos) {
 		return LimitClient
 	}
-	if !limiter.allowGlobal(nowNanos) {
+	if !limiter.noGlobalLimit && !limiter.allowGlobal(nowNanos) {
 		return LimitGlobal
 	}
 	return LimitAllowed

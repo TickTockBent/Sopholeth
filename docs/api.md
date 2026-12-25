@@ -162,7 +162,8 @@ Responses set `Cache-Control: no-store` and `X-Accel-Buffering: no`.
 Client endpoints are rate-limited per client and per node and return `429`
 with `Retry-After: 1` when a limit is reached; see
 [rate limits](configuration.md#rate-limits). `/v1/gossip/message` and
-`/v1/bootstrap` are not rate-limited.
+`/v1/bootstrap` have a separate, higher limit per sender, refused the same
+way; see [peer gossip and bootstrap](configuration.md#peer-gossip-and-bootstrap).
 
 A node also bounds how long a request may take to send and a response to be
 read, and how many connections it holds open. A request whose line and

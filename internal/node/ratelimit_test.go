@@ -205,6 +205,21 @@ func TestRateLimiterGlobalCeiling(t *testing.T) {
 	}
 }
 
+// TestRateLimiterWithoutGlobalLimit: a limiter built with NoGlobalLimit
+// limits each client and nothing else, and needs no global rate.
+func TestRateLimiterWithoutGlobalLimit(t *testing.T) {
+	limiter, _ := newClockedLimiter(t, RateLimiterConfig{PerClientRate: 2, PerClientBurst: 2, NoGlobalLimit: true})
+	for clientIndex := 0; clientIndex < 1000; clientIndex++ {
+		client := netip.AddrFrom4([4]byte{10, 0, byte(clientIndex >> 8), byte(clientIndex)})
+		if allowed := countAllowed(limiter, client, 10); allowed != 2 {
+			t.Fatalf("client %d admitted %d of 10, want its burst of 2", clientIndex, allowed)
+		}
+		if result := limiter.Allow(client); result != LimitClient {
+			t.Fatalf("drained client %d got %v, want LimitClient", clientIndex, result)
+		}
+	}
+}
+
 // TestRateLimiterClientOverLimitDoesNotDrainGlobal: a client refused by its
 // own limit must not use up the shared ceiling, or one client could lock
 // everyone out.
