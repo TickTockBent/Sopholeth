@@ -28,6 +28,9 @@
   stream mockup, and unused marketing assets. Condense the network/stream plans
   and omega design; update current guides for the running public testnet.
   Historical records remain in Git history.
+- Stop setting the legacy `NODE_GOSSIP_PORT` in the development
+  `docker-compose.yml`. No listener binds that port. The setting itself and the
+  advertised `port` field stay until the next wire-contract change.
 
 ### HTTP ingress
 
