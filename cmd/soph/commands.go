@@ -689,18 +689,21 @@ func (a *app) writeJSON(v any) error {
 	return enc.Encode(v)
 }
 
-// newKey returns a UUID-shaped random hex string, matching the shape the
-// MCP server generates. Keys are opaque to the network.
+// newKey returns a UUID-shaped random hex string of 128 random bits,
+// matching the shape the MCP server generates. Keys are opaque to the
+// network. There is no clock-based fallback, which could hand two keyless
+// writes the same key; crypto/rand.Read never returns an error since Go
+// 1.24, so the panic only documents the contract.
 func newKey() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("k-%d", time.Now().UnixNano())
+	var randomBytes [16]byte
+	if _, err := rand.Read(randomBytes[:]); err != nil {
+		panic(fmt.Sprintf("soph: crypto/rand failed generating a key: %v", err))
 	}
 	return fmt.Sprintf("%s-%s-%s-%s-%s",
-		hex.EncodeToString(b[0:4]),
-		hex.EncodeToString(b[4:6]),
-		hex.EncodeToString(b[6:8]),
-		hex.EncodeToString(b[8:10]),
-		hex.EncodeToString(b[10:16]),
+		hex.EncodeToString(randomBytes[0:4]),
+		hex.EncodeToString(randomBytes[4:6]),
+		hex.EncodeToString(randomBytes[6:8]),
+		hex.EncodeToString(randomBytes[8:10]),
+		hex.EncodeToString(randomBytes[10:16]),
 	)
 }

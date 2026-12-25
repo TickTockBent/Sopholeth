@@ -103,7 +103,7 @@ func main() {
 	nodeID := os.Getenv("NODE_ID")
 	nodeIDSet := nodeID != ""
 	if !nodeIDSet {
-		nodeID = fmt.Sprintf("node-%d", time.Now().UnixNano())
+		nodeID = newGeneratedNodeID()
 	}
 
 	address := os.Getenv("NODE_ADDRESS")
