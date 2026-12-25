@@ -753,6 +753,12 @@
   now names the field and the type it should hold, and nothing the peer
   chose. The connection is closed with `1003` as before. No stored value was
   involved: a hello carries none.
+- Do not repeat a refused WebSocket welcome in the log either (CLO-890). A
+  transient logged the JSON decoder's own message when the welcome from the
+  substrate it dialled did not decode, with the same repeated number. The
+  `Welcome payload decode failed` line now names the field and the type it
+  should hold. The hello and welcome lines share one function
+  (`ws.DescribeDecodeError`). The attach attempt fails as before.
 - Finish the opacity and local-lifetime tests (#183). No node behaviour
   changes beyond the hello log line above.
   - Duplicate, late and delayed copies, under the policy of #152. A second

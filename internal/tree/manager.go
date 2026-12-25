@@ -614,7 +614,7 @@ func (m *Manager) attach(ctx context.Context, conn *ws.Connection, timeout time.
 			}
 			var w ws.WelcomePayload
 			if err := json.Unmarshal(msg.Payload, &w); err != nil {
-				logging.Warn("Welcome payload decode failed: %v", err)
+				logging.Warn("Welcome payload decode failed: %s", ws.DescribeDecodeError(err, "welcome"))
 				signalRejected()
 				return
 			}

@@ -1170,19 +1170,6 @@ func (s *HTTPServer) wsHandler(w http.ResponseWriter, r *http.Request) {
 	wsHandler.ServeHTTP(w, r)
 }
 
-// describeHelloDecodeError says what was wrong with a hello without quoting
-// the hello. The decoder's own message for a number that does not fit its
-// field repeats the number as sent, which can be as long as a frame; the log
-// line names the field and the type it should hold and nothing the peer
-// chose.
-func describeHelloDecodeError(err error) string {
-	var typeError *json.UnmarshalTypeError
-	if errors.As(err, &typeError) && typeError.Field != "" {
-		return fmt.Sprintf("field %s does not hold a value of type %s", typeError.Field, typeError.Type)
-	}
-	return "the payload is not a hello object"
-}
-
 // bindWSConnection sets up the gossip dispatch on a freshly accepted child
 // connection and hands the connection to the tree manager, which owns it from
 // then on: it closes the connection if no hello arrives in time or when the
@@ -1208,7 +1195,7 @@ func (s *HTTPServer) bindWSConnection(conn *ws.Connection) {
 		}
 		var h ws.HelloPayload
 		if err := json.Unmarshal(msg.Payload, &h); err != nil {
-			logging.Warn("WS attach: hello decode failed: %s", describeHelloDecodeError(err))
+			logging.Warn("WS attach: hello decode failed: %s", ws.DescribeDecodeError(err, "hello"))
 			conn.Close(1003, "bad hello")
 			return
 		}
