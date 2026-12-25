@@ -13,7 +13,7 @@ the [`soph` client](cli.md) is a separate executable.
 
 | Component | Responsibility |
 | --- | --- |
-| [Memory store](../internal/storage/memory.go) | Local bytes, TTL checks, cleanup, and payload capacity. |
+| [Memory store](../internal/storage/memory.go) | Local bytes, TTL checks, cleanup, and capacity accounting (keys, values, and per-entry overhead). |
 | [Node entry point](../cmd/server/main.go) | Configuration, HTTP handlers, startup, and shutdown. |
 | [Cluster](../internal/cluster/node.go) | Local writes, replication, and acknowledgement tracking. |
 | [Gossip](../internal/gossip/protocol.go) | Peer knowledge, health checks, forwarding, and message deduplication. |

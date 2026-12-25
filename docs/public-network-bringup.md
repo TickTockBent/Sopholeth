@@ -235,7 +235,11 @@ Do not work around a bootstrap error by setting `NODE_PEERS`: that bypasses
 verified discovery. Check DNS, tunnel routing, hostname/ID, and logs instead.
 
 Each root uses enclave `default`, replication factor 3, a five-second write
-wait, 64 MiB payload capacity, a 512 MiB container memory limit, and one CPU.
+wait, 64 MiB storage capacity, a 512 MiB container memory limit, and one CPU.
+The 64 MiB counts each entry's key bytes, value bytes, and a fixed 256 bytes,
+so a root holds at most about 262,000 entries (all empty values) and about 647
+entries of the maximum size. The rest of the container limit is headroom for
+connections, stream subscribers, request buffers, and the Go runtime.
 The node admits at most **100 KiB (102400 bytes) per value** and **1 KiB per
 decoded key** on client and peer writes, and clamps all stored TTLs to five
 minutes–24 hours. Oversized writes return 413 without being stored, ACKed, or

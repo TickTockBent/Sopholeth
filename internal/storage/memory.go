@@ -22,6 +22,29 @@ const (
 	// regardless of how many entries expired at once (#220).
 	DefaultSweepBatch = 256
 
+	// EntryOverheadBytes is the fixed charge every live entry adds to the
+	// capacity count on top of its key and value bytes, so that empty values
+	// and short keys cannot grow the store without limit (#217).
+	//
+	// It approximates what one entry costs in the store's own structures on a
+	// 64-bit platform, excluding the key and value bytes themselves:
+	//
+	//	Entry struct                     128 bytes
+	//	treapNode (40, in a 48 class)     48 bytes
+	//	data map slot (16-byte string
+	//	  header, 8-byte pointer, control
+	//	  byte, at up to 7/8 load)        28-57 bytes
+	//	expiryHeap slot (8-byte pointer,
+	//	  plus append growth slack)        8-16 bytes
+	//
+	// That sums to roughly 212-249 bytes. TestEntryOverheadMatchesMeasuredHeap
+	// measures 200-241 bytes per empty-value entry between 1,000 and 1,000,000
+	// entries on go1.27 linux/amd64. 256 covers the measured worst case and
+	// leaves a little for allocator size-class rounding of keys and values.
+	// It is an estimate for admission, not an exact memory figure: stream
+	// subscribers, connections and the Go runtime are not counted.
+	EntryOverheadBytes = 256
+
 	// MaxScanPageLimit caps the page size honored by HTTP keysHandler;
 	// defined here as a storage-level reference constant.
 	MaxScanPageLimit = 1000
@@ -69,7 +92,7 @@ type MemoryStore struct {
 	mutex        sync.RWMutex
 	cleanup      chan bool
 	maxBytes     int64 // 0 = unlimited
-	currentBytes int64
+	currentBytes int64 // sum of entryCharge over every entry in data
 	now          func() time.Time
 	sequence     uint64
 	subscribers  map[*Subscription]struct{}
@@ -85,8 +108,17 @@ type MemoryStore struct {
 	expiryHeap expiryHeap
 }
 
+// entryCharge is what one entry counts against capacity: its key bytes, its
+// value bytes, and the fixed EntryOverheadBytes. Every add to and subtract
+// from currentBytes goes through it, so the two cannot disagree.
+func entryCharge(key string, valueLength int) int64 {
+	return int64(len(key)) + int64(valueLength) + EntryOverheadBytes
+}
+
 // NewMemoryStore creates a new store. maxBytes sets the capacity limit in bytes;
-// 0 means unlimited. When the limit is reached, writes are rejected with ErrStoreFull.
+// 0 means unlimited. Capacity counts each entry's key bytes, value bytes, and
+// EntryOverheadBytes. When the limit is reached, writes are rejected with
+// ErrStoreFull.
 func NewMemoryStore(maxBytes int64) *MemoryStore {
 	store := &MemoryStore{
 		data:        make(map[string]*Entry),
@@ -104,22 +136,23 @@ func (m *MemoryStore) Put(key string, data []byte, ttl time.Duration) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
-	newSize := int64(len(data))
+	newCharge := entryCharge(key, len(data))
 
-	// Account for overwrites: subtract the old entry's size if the key exists
-	var oldSize int64
+	// Account for overwrites: credit back the old entry's full charge if the
+	// key exists. The entry is updated in place, so nothing else stays behind.
+	var oldCharge int64
 	existing, exists := m.data[key]
 	if exists {
-		oldSize = int64(len(existing.Data))
+		oldCharge = entryCharge(existing.key, len(existing.Data))
 	}
 
 	// Issue #162: If capacity would be exceeded, reclaim expired entries from the top
 	// of the min-heap until the write fits, capped at DefaultSweepBatch to keep the
 	// request path bounded (#220, #162).
-	if m.maxBytes > 0 && (m.currentBytes-oldSize+newSize) > m.maxBytes {
+	if m.maxBytes > 0 && (m.currentBytes-oldCharge+newCharge) > m.maxBytes {
 		now := m.now()
 		reclaimed := 0
-		for len(m.expiryHeap) > 0 && reclaimed < DefaultSweepBatch && (m.currentBytes-oldSize+newSize) > m.maxBytes {
+		for len(m.expiryHeap) > 0 && reclaimed < DefaultSweepBatch && (m.currentBytes-oldCharge+newCharge) > m.maxBytes {
 			top := m.expiryHeap[0]
 			if now.Before(top.ExpiresAt) {
 				break
@@ -131,11 +164,11 @@ func (m *MemoryStore) Put(key string, data []byte, ttl time.Duration) error {
 			if poppedKey == key {
 				exists = false
 				existing = nil
-				oldSize = 0
+				oldCharge = 0
 			}
 		}
 
-		if (m.currentBytes - oldSize + newSize) > m.maxBytes {
+		if (m.currentBytes - oldCharge + newCharge) > m.maxBytes {
 			return ErrStoreFull
 		}
 	}
@@ -172,7 +205,7 @@ func (m *MemoryStore) Put(key string, data []byte, ttl time.Duration) error {
 		heap.Push(&m.expiryHeap, entry)
 	}
 
-	m.currentBytes = m.currentBytes - oldSize + newSize
+	m.currentBytes = m.currentBytes - oldCharge + newCharge
 	if len(m.subscribers) > 0 {
 		m.publishLocked(Event{Kind: "put", Entry: preview(key, m.data[key])})
 	}
@@ -266,7 +299,7 @@ func (m *MemoryStore) popExpiredEntryLocked() *Entry {
 	entry := heap.Pop(&m.expiryHeap).(*Entry)
 	key := entry.key
 	if _, ok := m.data[key]; ok {
-		m.currentBytes -= int64(len(entry.Data))
+		m.currentBytes -= entryCharge(entry.key, len(entry.Data))
 		m.unlinkLocked(entry)
 		delete(m.data, key)
 		m.keyIndex = treapDelete(m.keyIndex, key)
@@ -309,7 +342,9 @@ func (m *MemoryStore) Close() {
 	}
 }
 
-// GetStats returns storage statistics
+// GetStats returns the entry count and the total value bytes held. The byte
+// figure is payload only; it is not the capacity charge, which also counts
+// key bytes and EntryOverheadBytes per entry.
 func (m *MemoryStore) GetStats() (int, int64) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()

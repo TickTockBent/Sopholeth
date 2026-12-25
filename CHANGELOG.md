@@ -80,6 +80,25 @@
   in parallel, so a stalled child costs one write timeout, not one each.
   `Stop` is safe to call more than once.
 
+### Storage
+
+- Count key bytes and per-entry overhead against storage capacity (#217).
+  `NODE_MAX_STORAGE_MB` used to count value bytes only, so empty values and
+  long keys grew a node's memory without ever counting: 200,000 empty-value
+  entries fitted under a 1 MiB cap. Each entry now counts its key bytes, its
+  value bytes, and a fixed 256 bytes (`storage.EntryOverheadBytes`) for the
+  entry, key-index, map and expiry-heap structures; a test measures 200–241
+  bytes per entry on 64-bit Linux. An overwrite credits back the old entry's
+  whole count, and expiry, sweeping and reclaim on a full store credit it
+  back too (#162). No new setting.
+  **Compatibility:** an existing cap now admits fewer entries, and a node
+  that was below its cap can start answering `507` after upgrading. A store
+  of `N` MiB holds at most `N` × 4096 entries. For 100 KiB values the change
+  is about 1%; for small values it is large (a 64 MiB root holds at most
+  262,144 entries, where before the number of empty-value entries was
+  unbounded). Raise `NODE_MAX_STORAGE_MB` if the old entry count is wanted,
+  and keep the container memory limit above it.
+
 ### Replication
 
 - Cap inbound WebSocket messages at 10 MiB on every connection, substrate
