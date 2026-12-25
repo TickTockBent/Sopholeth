@@ -7,10 +7,10 @@ The dashboard uses `DASHBOARD_STATE_DIR` for its own state.
 
 | Variable | HTTP node default | Purpose |
 | --- | --- | --- |
-| `NODE_HTTP_PORT` | `8080` | HTTP API, gossip, and WebSocket port. |
+| `NODE_HTTP_PORT` | `8080` | HTTP API, gossip, and WebSocket port. `0` lets the operating system pick a free port; see [listener binding](#listener-binding). |
 | `NODE_ID` | Generated | Node identifier. Use distinct IDs within a deployment. A generated ID changes on every start; set a fixed one for any node others rely on. |
 | `NODE_HTTP_ORIGIN` | Empty | External HTTP(S) origin for API/gossip behind a proxy; public roots must match their signed HTTPS origin. |
-| `NODE_ADDRESS` | `localhost` | Advertised hostname or address peers use to reach this node; does not control listener binding. |
+| `NODE_ADDRESS` | `localhost` | Advertised hostname or address peers use to reach this node. A standalone node binds every interface whatever this is; see [listener binding](#listener-binding) for MCP mode. |
 | `NODE_NETWORK` | `public` | Signed public discovery or `private` manual discovery. |
 | `NODE_PEERS` | Empty | Comma-separated bootstrap seeds, as bare `host:httpPort` or explicit HTTP(S) origins. |
 | `NODE_ENCLAVE` | `default` | Data replication boundary. |
@@ -26,9 +26,41 @@ check retires it. With the `localhost` default, peers on other hosts send this
 node's PINGs and PUTs to themselves, so they evict it and it receives no
 replicas. Embedded MCP nodes are exempt from the warning.
 
-The HTTP listener binds all interfaces. Private mode disables public HTTPS
-discovery; it does not add authentication or bind to loopback. An enclave is
-a replication boundary, not an access-control boundary.
+Private mode disables public HTTPS discovery; it does not add authentication
+or bind to loopback. An enclave is a replication boundary, not an
+access-control boundary.
+
+### Listener binding
+
+The node opens its HTTP listener first, before it bootstraps or starts
+gossip, and serves on that same listener. If the port cannot be bound (for
+example, it is in use) the node logs `HTTP listen failed` and exits without
+contacting any peer.
+
+With `NODE_HTTP_PORT=0` the operating system picks the port. The node
+advertises the port it was given, not `0`: bootstrap requests, gossip, the
+WebSocket hello and the startup log all carry the bound port. The log line
+`HTTP listener bound to <address>:<port>` shows it. Peers need a route to
+that port, so use `0` only where they can reach any port on the node (the
+same host, or a network without port filtering), and not behind a proxy or
+port mapping.
+
+The address the listener binds is separate from the address the node
+advertises:
+
+- A standalone node binds every interface, whatever `NODE_ADDRESS` is.
+- An MCP node (`--mcp`) binds one loopback address when everything it
+  advertises is loopback: `127.0.0.1` for the `localhost` default, or the
+  loopback IP literal given in `NODE_ADDRESS` (`127.0.0.1`, `::1`). Only
+  processes on the same host can reach it.
+- An MCP node whose `NODE_ADDRESS` or `NODE_HTTP_ORIGIN` names anything other
+  than `localhost` or a loopback IP literal binds every interface, as a
+  standalone node does. Advertising such an address asks peers on other hosts
+  to connect, and it may belong to a NAT or proxy in front of the host, so the
+  node does not try to bind it. Hostnames are not resolved for this decision.
+
+There is no separate bind setting. A loopback bind is not access control:
+any local process can still read, list, and overwrite through the listener.
 
 Setting manual peers bypasses signed discovery even in public mode. Such a
 node does not become a verified root and returns `403` from public
@@ -268,8 +300,12 @@ values up to about 1.6 MiB fit however they are escaped and values that need
 little escaping fit up to nearly 10 MiB; a larger `store` is refused by the
 message limit, as a larger HTTP `PUT` is by the body limit.
 
-MCP mode still starts an HTTP listener on all interfaces. A dedicated bind
-setting and its defaults remain [prelaunch work](roadmap.md#before-public-alpha).
+MCP mode still starts an HTTP listener, which other nodes use to replicate to
+it. With the defaults it listens on `127.0.0.1` only and advertises
+`localhost` with the port the operating system assigned, so peers on the same
+host reach it and other hosts cannot. Setting `NODE_ADDRESS` or
+`NODE_HTTP_ORIGIN` to a non-loopback address makes it listen on every
+interface; see [listener binding](#listener-binding).
 
 ## Dashboard state
 

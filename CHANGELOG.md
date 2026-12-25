@@ -202,6 +202,21 @@
 
 ### Node lifecycle
 
+- Bind the HTTP listener before anything reads its port, and bind loopback
+  only in MCP mode (#158, #126). The node built its cluster node, sent its
+  bootstrap requests and built the tree manager with the configured
+  `NODE_HTTP_PORT` and opened the listener afterwards. With port `0`, the MCP
+  default, it advertised `http_port: 0`, so peers sent its gossip to port 0
+  and it received no replicas. The listener is now opened first and the bound
+  port is the only port value the rest of startup sees; the server serves on
+  that same listener. A port that cannot be bound stops the node before it
+  contacts a peer. The listener was also bound to every interface in every
+  mode. An MCP node now binds `127.0.0.1` (or the loopback IP literal in
+  `NODE_ADDRESS`) unless `NODE_ADDRESS` or `NODE_HTTP_ORIGIN` advertises a
+  non-loopback address, in which case it binds every interface so that what
+  it advertises stays reachable. Standalone nodes bind every interface as
+  before. The startup log line is now `HTTP listener bound to
+  <address>:<port>`. See [listener binding](docs/configuration.md#listener-binding).
 - Finish shutdown before the process exits (#151). On SIGINT or SIGTERM a
   standalone node returned from `main` as soon as `http.Server.Serve` did,
   which happens the moment `Shutdown` closes the listener. In-flight requests

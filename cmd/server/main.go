@@ -25,8 +25,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"net"
-
 	"sopholeth/internal/buildinfo"
 	"sopholeth/internal/cluster"
 	"sopholeth/internal/discovery"
@@ -132,7 +130,7 @@ func main() {
 	}
 
 	// Configuration: one name per setting, no aliases
-	httpPort := envInt("NODE_HTTP_PORT", defaultHTTPPort)
+	configuredHTTPPort := envInt("NODE_HTTP_PORT", defaultHTTPPort)
 	gossipPort := envInt("NODE_GOSSIP_PORT", defaultGossipPort)
 	replicationFactor := envInt("NODE_REPLICATION", 3)
 	minTTL := envInt("NODE_MIN_TTL", 300)
@@ -216,6 +214,15 @@ func main() {
 		bootstrapNodes = publicDiscovery.Seeds()
 	} else if network == "public" {
 		logging.Warn("NODE_PEERS supplies unverified bootstrap seeds; this node cannot claim an official root role")
+	}
+	// Bind the HTTP listener before anything reads the port. NODE_HTTP_PORT
+	// may be 0 (the MCP default), and the cluster node, bootstrap and the
+	// tree manager all advertise the port they are given, so httpPort is the
+	// bound port and is never assigned again (#158). The server serves on
+	// this same listener below.
+	listener, httpPort, err := bindHTTPListener(httpBindHost(mcpMode, address, httpOrigin), configuredHTTPPort)
+	if err != nil {
+		log.Fatalf("HTTP listen failed: %v", err)
 	}
 	clusterNode := cluster.NewClusterNode(nodeID, address, gossipPort, httpPort, replicationFactor, int64(maxStorageMB)*1024*1024, time.Duration(writeTimeout)*time.Second, clusterSecret, enclave)
 	limits := cluster.DefaultWriteLimits()
@@ -358,18 +365,9 @@ func main() {
 		logging.Info("  pprof: enabled on %s (do not expose in untrusted environments)", pprofAddr)
 	}
 
-	// Create HTTP server for graceful shutdown support. When httpPort is 0
-	// (default in MCP mode) we bind first and read the chosen port back so
-	// the log line and any potential gossip-self-discovery code see the
-	// real listener.
-	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", httpPort))
-	if err != nil {
-		log.Fatalf("HTTP listen failed: %v", err)
-	}
-	if tcpAddr, ok := listener.Addr().(*net.TCPAddr); ok {
-		httpPort = tcpAddr.Port
-		logging.Info("  HTTP listener bound to :%d", httpPort)
-	}
+	// Create HTTP server for graceful shutdown support. It serves on the
+	// listener bound before the cluster node was built.
+	logging.Info("  HTTP listener bound to %s", listener.Addr())
 	// Cap open connections in total and per client; the server's timeouts
 	// bound how long each may stall (#219).
 	listener = node.NewConnectionLimiter(node.ConnectionLimiterConfig{
