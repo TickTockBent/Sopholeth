@@ -206,3 +206,35 @@ minimum, and a nonnumeric argument returns a tool error.
 
 The store response's expiry is an estimate produced after the write completes.
 Use retrieve or exists for metadata from the actual stored entry.
+
+### MCP protocol
+
+The server speaks MCP over stdio only: one JSON-RPC message per line on
+stdin and stdout, logs on stderr. It offers the `tools` capability and
+nothing else.
+
+It implements MCP revisions `2024-11-05`, `2025-03-26`, `2025-06-18` and
+`2025-11-25`. `initialize` answers with the requested `protocolVersion` when
+it is one of these, and otherwise with `2025-11-25`, including when the field
+is absent. A `protocolVersion` that is not a string returns invalid params
+(`-32602`) with the supported list in the error data. JSON-RPC batches, which
+only `2025-03-26` uses, are accepted.
+
+Revision `2026-07-28` is not implemented. It drops the `initialize` handshake
+and requires `server/discover`, which this server answers with method not
+found (`-32601`); clients of that revision then fall back to `initialize`.
+
+| Condition | Response |
+| --- | --- |
+| Unknown RPC method | JSON-RPC error `-32601` |
+| `tools/call` with an unknown or empty tool name | JSON-RPC error `-32602` |
+| A tool ran and failed, including bad arguments | Result with `isError: true` |
+| Line is not valid JSON | JSON-RPC error `-32700` with a null `id` |
+| Line longer than 10 MiB | JSON-RPC error `-32600` with a null `id`; the line is discarded |
+
+One message may be at most 10 MiB (10,485,760 bytes), not counting the line
+terminator. A longer line is read and dropped without being held in memory,
+answered with one error whose `data.max_frame_bytes` gives the limit, and the
+server goes on to the next line. The `id` is null because the request was not
+parsed. See [MCP defaults](configuration.md#mcp-defaults) for how this relates
+to the value limit.

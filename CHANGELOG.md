@@ -57,6 +57,38 @@
     `0` refused every client request. An invalid `NODE_TRUST_PROXY` entry
     stops the node at startup.
 
+### MCP
+
+- Report the build version in MCP `serverInfo` (CLO-580). `initialize`
+  answered with a hardcoded `2.1.0` from before the rename. The node and
+  `soph version` now read one value from `internal/buildinfo`: the version
+  linked into a release build, else the module version the Go toolchain stamps
+  from the checkout (for example `v0.0.0-20261219190306-351d99a95190`), else
+  `devel`. The Docker image takes it from an optional `VERSION` build argument
+  and reports `devel` without one; the publish workflow does not pass it yet.
+  `soph version` printed "development build" and now prints the same value.
+- Negotiate only the MCP revisions the server implements (#132). `initialize`
+  echoed back any `protocolVersion` the client sent. It now answers with the
+  requested version for `2024-11-05`, `2025-03-26`, `2025-06-18` and
+  `2025-11-25`, and with `2025-11-25` for anything else, including an absent
+  version. A version that is not a string returns `-32602` with the supported
+  list. To make `2025-03-26` true the server now accepts JSON-RPC batches,
+  the one requirement of that revision it lacked. `2026-07-28` is not
+  implemented: it has no handshake and needs `server/discover`. See
+  [MCP protocol](docs/api.md#mcp-protocol).
+- Return invalid params (`-32602`) for an unknown or empty tool name in
+  `tools/call` (#129). It returned method not found (`-32601`), which is for
+  unknown RPC methods, and an empty name gave the message "unknown tool: ".
+  Failures of a tool that ran still come back as `isError: true` results.
+- Bound the size of one MCP message (#128). The server read each line with no
+  limit; the 1 MiB buffer was a starting size, not a cap, so a line of any
+  length was held in memory. A message may now be at most 10 MiB, the same
+  envelope as HTTP bodies and WebSocket messages. A longer line is dropped as
+  it is read, answered with `-32600` and a null `id`, and the server carries
+  on with the next line. The value limit (`NODE_MAX_VALUE_BYTES`) still
+  applies to the decoded `data` of a `store`; see
+  [MCP defaults](docs/configuration.md#mcp-defaults).
+
 ### Node lifecycle
 
 - Finish shutdown before the process exits (#151). On SIGINT or SIGTERM a

@@ -19,13 +19,70 @@ import (
 	"sync"
 	"time"
 
+	"sopholeth/internal/buildinfo"
 	"sopholeth/internal/cluster"
 	"sopholeth/internal/storage"
+	"sopholeth/internal/transport/ws"
 )
 
 const defaultStoreTTLSeconds = 30 * 60
 
-const protocolVersion = "2024-11-05"
+// MaxFrameBytes is the largest JSON-RPC message the server reads from one
+// line of input, not counting the line terminator. It is the node's one
+// envelope size, ws.MaxFrameBytes (10 MiB), which also caps HTTP request
+// bodies and WebSocket messages, so no surface accepts a larger write than
+// another.
+//
+// The frame limit is separate from the value limit. A store call carries the
+// value as a JSON string in "data", and the node checks the decoded value
+// against NODE_MAX_VALUE_BYTES (default 100 KiB) after parsing. JSON
+// escaping can make the serialized string up to six times the decoded size
+// (every byte written as \u00XX), so a default-size value needs at most
+// about 600 KiB of frame, plus up to 6 KiB for a 1 KiB key and a few hundred
+// bytes of envelope. If NODE_MAX_VALUE_BYTES is raised, a value of up to
+// about 1.6 MiB fits however it is escaped, a value that needs little
+// escaping fits up to nearly 10 MiB, and above that the frame limit refuses
+// the call first, as the HTTP body cap does for PUT.
+const MaxFrameBytes = int(ws.MaxFrameBytes)
+
+// readBufferBytes is the size of the input buffer. It bounds how much is
+// read at a time, not how long a line may be; MaxFrameBytes does that.
+const readBufferBytes = 64 * 1024
+
+// supportedProtocolVersions lists the MCP revisions this server implements,
+// newest first. Each was checked against its published lifecycle, tools and
+// stdio transport pages for a tools-only stdio server:
+//
+//   - 2024-11-05: the baseline this server was written against.
+//   - 2025-03-26: adds one requirement that applies here, receiving JSON-RPC
+//     batches (dispatchBatch). Authorization and Streamable HTTP are HTTP
+//     only; tool annotations are optional.
+//   - 2025-06-18: removes batching; structured output, title and _meta are
+//     optional for servers.
+//   - 2025-11-25: icons, tasks and elicitation are optional; input validation
+//     failures are tool execution errors, which toolStore and the others
+//     already return.
+//
+// 2026-07-28 is not supported. It replaces the initialize handshake with
+// per-request metadata and requires server/discover, resultType on every
+// result and cache fields on tools/list, none of which exist here. Its
+// clients probe stdio servers with server/discover and fall back to
+// initialize on any unrecognized error; this server answers that probe with
+// method not found.
+var supportedProtocolVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
+
+// negotiateProtocolVersion applies the lifecycle rule shared by every
+// supported revision: answer with the requested version when the server
+// supports it, otherwise with the latest version the server supports. The
+// client disconnects if it cannot use the answer.
+func negotiateProtocolVersion(requestedVersion string) string {
+	for _, supportedVersion := range supportedProtocolVersions {
+		if requestedVersion == supportedVersion {
+			return supportedVersion
+		}
+	}
+	return supportedProtocolVersions[0]
+}
 
 // Server reads JSON-RPC requests line by line from in and writes replies to
 // out. Concurrent writes from request-handler goroutines are serialized
@@ -38,19 +95,57 @@ type Server struct {
 	in  *bufio.Reader
 	out io.Writer
 
+	maxFrameBytes int
+
 	writeMu sync.Mutex
 }
 
 func NewServer(cn *cluster.ClusterNode, in io.Reader, out io.Writer, minTTL, maxTTL int) *Server {
-	// Large initial buffer so big PUT payloads (capped at storage limits)
-	// don't trip bufio's default 64KB line limit.
-	br := bufio.NewReaderSize(in, 1<<20)
 	return &Server{
-		cluster: cn,
-		minTTL:  minTTL,
-		maxTTL:  maxTTL,
-		in:      br,
-		out:     out,
+		cluster:       cn,
+		minTTL:        minTTL,
+		maxTTL:        maxTTL,
+		in:            bufio.NewReaderSize(in, readBufferBytes),
+		out:           out,
+		maxFrameBytes: MaxFrameBytes,
+	}
+}
+
+// inboundFrame is one line of input: its payload without the terminator, or
+// a marker that the line was longer than the frame limit and was discarded.
+type inboundFrame struct {
+	payload   []byte
+	oversized bool
+}
+
+// readFrame reads one line. It never holds more than maxFrameBytes of a line
+// (plus its terminator and one read buffer): once a line passes the limit,
+// what was collected is released and the rest of the line is read and
+// dropped up to its newline, so the next line starts clean. A final line
+// without a newline is returned together with io.EOF.
+func readFrame(reader *bufio.Reader, maxFrameBytes int) (inboundFrame, error) {
+	const terminatorAllowance = len("\r\n")
+	var frame inboundFrame
+	for {
+		fragment, readErr := reader.ReadSlice('\n')
+		if !frame.oversized {
+			if len(frame.payload)+len(fragment) > maxFrameBytes+terminatorAllowance {
+				frame = inboundFrame{oversized: true}
+			} else {
+				frame.payload = append(frame.payload, fragment...)
+			}
+		}
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			continue
+		}
+		if !frame.oversized {
+			frame.payload = bytes.TrimSuffix(frame.payload, []byte("\n"))
+			frame.payload = bytes.TrimSuffix(frame.payload, []byte("\r"))
+			if len(frame.payload) > maxFrameBytes {
+				frame = inboundFrame{oversized: true}
+			}
+		}
+		return frame, readErr
 	}
 }
 
@@ -62,24 +157,21 @@ func (s *Server) Run(ctx context.Context) error {
 	defer wg.Wait()
 
 	// Buffered + ctx-aware send so a Run() exit via ctx cancellation
-	// doesn't strand the reader goroutine forever blocked on `lines <-`.
-	// ReadBytes still pins the goroutine until stdin closes, but that's
+	// doesn't strand the reader goroutine forever blocked on `frames <-`.
+	// The read still pins the goroutine until stdin closes, but that's
 	// always finite — the parent closes our stdin when it tears us down.
-	lines := make(chan []byte, 1)
+	frames := make(chan inboundFrame, 1)
 	readErr := make(chan error, 1)
 	go func() {
-		defer close(lines)
+		defer close(frames)
 		for {
-			line, err := s.in.ReadBytes('\n')
-			if len(line) > 0 {
-				line = bytes.TrimRight(line, "\r\n")
-				if len(line) > 0 {
-					select {
-					case lines <- line:
-					case <-ctx.Done():
-						readErr <- ctx.Err()
-						return
-					}
+			frame, err := readFrame(s.in, s.maxFrameBytes)
+			if frame.oversized || len(frame.payload) > 0 {
+				select {
+				case frames <- frame:
+				case <-ctx.Done():
+					readErr <- ctx.Err()
+					return
 				}
 			}
 			if err != nil {
@@ -93,7 +185,7 @@ func (s *Server) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case line, ok := <-lines:
+		case frame, ok := <-frames:
 			if !ok {
 				err := <-readErr
 				if errors.Is(err, io.EOF) {
@@ -101,11 +193,20 @@ func (s *Server) Run(ctx context.Context) error {
 				}
 				return err
 			}
+			if frame.oversized {
+				// The request id went with the discarded line, so the error
+				// carries a null id. The server stays up for the next line.
+				oversizedError := nullIDError(codeInvalidRequest,
+					fmt.Sprintf("message exceeds the %d-byte frame limit and was discarded", s.maxFrameBytes))
+				oversizedError.Error.Data = map[string]any{"max_frame_bytes": s.maxFrameBytes}
+				s.writeMessage(oversizedError)
+				continue
+			}
 			wg.Add(1)
 			go func(raw []byte) {
 				defer wg.Done()
 				s.dispatch(ctx, raw)
-			}(line)
+			}(frame.payload)
 		}
 	}
 }
@@ -141,18 +242,62 @@ const (
 )
 
 func (s *Server) dispatch(ctx context.Context, raw []byte) {
+	if trimmed := bytes.TrimLeft(raw, " \t\r\n"); len(trimmed) > 0 && trimmed[0] == '[' {
+		s.dispatchBatch(ctx, raw)
+		return
+	}
+	if response := s.process(ctx, raw); response != nil {
+		s.writeMessage(*response)
+	}
+}
+
+// dispatchBatch handles a JSON-RPC batch: an array of requests and
+// notifications answered with one array of responses, or with nothing when
+// every element was a notification. MCP 2025-03-26 requires servers to
+// receive batches; the revisions before and after do not use them. Elements
+// are processed in order.
+func (s *Server) dispatchBatch(ctx context.Context, raw []byte) {
+	var batchElements []json.RawMessage
+	if err := json.Unmarshal(raw, &batchElements); err != nil {
+		s.writeMessage(nullIDError(codeParseError, err.Error()))
+		return
+	}
+	if len(batchElements) == 0 {
+		s.writeMessage(nullIDError(codeInvalidRequest, "empty batch"))
+		return
+	}
+	batchResponses := make([]rpcResponse, 0, len(batchElements))
+	for _, batchElement := range batchElements {
+		if response := s.process(ctx, batchElement); response != nil {
+			batchResponses = append(batchResponses, *response)
+		}
+	}
+	if len(batchResponses) > 0 {
+		s.writeMessage(batchResponses)
+	}
+}
+
+// nullIDError builds an error response for input whose request id is not
+// known, which JSON-RPC answers with a null id.
+func nullIDError(code int, message string) rpcResponse {
+	return rpcResponse{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("null"),
+		Error:   &rpcError{Code: code, Message: message},
+	}
+}
+
+// process handles one request or notification and returns the response to
+// send, or nil for a notification.
+func (s *Server) process(ctx context.Context, raw []byte) *rpcResponse {
 	var req rpcRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		// No ID available — emit a parse error with a null id so a
 		// conforming client can still surface it. Notifications also fail
 		// parse here, but that's correct: a malformed frame is a protocol
 		// error either way.
-		s.writeResponse(rpcResponse{
-			JSONRPC: "2.0",
-			ID:      json.RawMessage("null"),
-			Error:   &rpcError{Code: codeParseError, Message: err.Error()},
-		})
-		return
+		response := nullIDError(codeParseError, err.Error())
+		return &response
 	}
 
 	// Notification: no id field. JSON-RPC requires we MUST NOT respond.
@@ -161,7 +306,7 @@ func (s *Server) dispatch(ctx context.Context, raw []byte) {
 	result, rpcErr := s.handle(ctx, req.Method, req.Params)
 
 	if isNotification {
-		return
+		return nil
 	}
 
 	resp := rpcResponse{JSONRPC: "2.0", ID: req.ID}
@@ -170,11 +315,13 @@ func (s *Server) dispatch(ctx context.Context, raw []byte) {
 	} else {
 		resp.Result = result
 	}
-	s.writeResponse(resp)
+	return &resp
 }
 
-func (s *Server) writeResponse(resp rpcResponse) {
-	data, err := json.Marshal(resp)
+// writeMessage writes one response, or one batch of responses, as a single
+// line.
+func (s *Server) writeMessage(message any) {
+	data, err := json.Marshal(message)
 	if err != nil {
 		// Last-resort error envelope. If even this fails, we silently drop —
 		// stdout is the only return channel and we can't log to it.
@@ -207,27 +354,43 @@ func (s *Server) handle(ctx context.Context, method string, params json.RawMessa
 }
 
 func (s *Server) handleInitialize(params json.RawMessage) (any, *rpcError) {
-	// Echo the client's protocol version if provided; otherwise advertise
-	// the baseline we implement against. The MCP spec lets server pick.
-	var p struct {
-		ProtocolVersion string `json:"protocolVersion"`
+	// A client must send a protocol version string. One that sends none
+	// (absent or null) is treated like one that asked for a version this
+	// server does not have: it is offered the latest and decides for itself.
+	// A protocolVersion of any other JSON type, or params that are not an
+	// object, are malformed and rejected as invalid params, with the
+	// supported versions in the error data as the lifecycle page shows.
+	var initializeParams struct {
+		ProtocolVersion json.RawMessage `json:"protocolVersion"`
 	}
-	if len(params) > 0 {
-		_ = json.Unmarshal(params, &p)
+	if len(params) > 0 && !bytes.Equal(bytes.TrimSpace(params), []byte("null")) {
+		if err := json.Unmarshal(params, &initializeParams); err != nil {
+			return nil, &rpcError{
+				Code:    codeInvalidParams,
+				Message: "initialize params must be an object",
+				Data:    map[string]any{"supported": supportedProtocolVersions},
+			}
+		}
 	}
-	version := p.ProtocolVersion
-	if version == "" {
-		version = protocolVersion
+	requestedVersion := ""
+	if rawVersion := initializeParams.ProtocolVersion; len(rawVersion) > 0 && !bytes.Equal(rawVersion, []byte("null")) {
+		if err := json.Unmarshal(rawVersion, &requestedVersion); err != nil {
+			return nil, &rpcError{
+				Code:    codeInvalidParams,
+				Message: "protocolVersion must be a string",
+				Data:    map[string]any{"supported": supportedProtocolVersions, "requested": rawVersion},
+			}
+		}
 	}
 
 	return map[string]any{
-		"protocolVersion": version,
+		"protocolVersion": negotiateProtocolVersion(requestedVersion),
 		"capabilities": map[string]any{
 			"tools": map[string]any{},
 		},
 		"serverInfo": map[string]any{
 			"name":    "sopholeth",
-			"version": "2.1.0",
+			"version": buildinfo.Version(),
 		},
 	}, nil
 }
@@ -342,8 +505,13 @@ func (s *Server) handleToolCall(ctx context.Context, params json.RawMessage) (an
 		payload, err = s.toolExists(p.Arguments)
 	case "list_keys":
 		payload, err = s.toolListKeys(p.Arguments)
+	case "":
+		return nil, &rpcError{Code: codeInvalidParams, Message: "tool name is required"}
 	default:
-		return nil, &rpcError{Code: codeMethodNotFound, Message: "unknown tool: " + p.Name}
+		// An unknown tool is a protocol error with the invalid-params code,
+		// as the MCP tools pages show. Method not found is for unknown RPC
+		// methods; isError results are for failures of a tool that ran.
+		return nil, &rpcError{Code: codeInvalidParams, Message: fmt.Sprintf("unknown tool: %q", p.Name)}
 	}
 
 	if err != nil {

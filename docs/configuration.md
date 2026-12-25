@@ -150,6 +150,16 @@ store capacity is 50 MiB, gossip metadata port is `0`, and log level is
 `warn`. Explicit environment values override these defaults. Logs go to
 stderr; stdout carries MCP messages.
 
+One MCP message (one line of JSON-RPC) may be at most 10 MiB. This is the
+same fixed envelope that caps HTTP request bodies and WebSocket messages; it
+is not configurable. `NODE_MAX_VALUE_BYTES` applies separately, to the decoded
+`data` string of a `store` call. JSON escaping can make a string up to six
+times its decoded size, so a value at the default 100 KiB limit needs at most
+about 600 KiB of message and always fits. If `NODE_MAX_VALUE_BYTES` is raised,
+values up to about 1.6 MiB fit however they are escaped and values that need
+little escaping fit up to nearly 10 MiB; a larger `store` is refused by the
+message limit, as a larger HTTP `PUT` is by the body limit.
+
 MCP mode still starts an HTTP listener on all interfaces. A dedicated bind
 setting and its defaults remain [prelaunch work](roadmap.md#before-public-alpha).
 

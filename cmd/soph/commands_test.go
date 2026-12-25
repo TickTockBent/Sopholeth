@@ -14,6 +14,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"sopholeth/internal/buildinfo"
 	"sopholeth/internal/client"
 	"sopholeth/internal/client/clienttest"
 	"sopholeth/internal/discovery"
@@ -331,5 +332,13 @@ func TestPutConcurrentOverwriteIsOnlyObservedMetadata(t *testing.T) {
 	}
 	if value, _ := node.Value("shared"); string(value) != "other writer" {
 		t.Fatalf("overwrite did not occur: %q", value)
+	}
+}
+
+func TestVersionReportsBuildVersion(t *testing.T) {
+	ta := newTestApp(t)
+	out, _ := ta.mustRun(t, "", "version")
+	if want := "soph " + buildinfo.Version() + " (Sopholeth client)\n"; out != want {
+		t.Fatalf("version output = %q, want %q", out, want)
 	}
 }
