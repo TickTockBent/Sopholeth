@@ -83,6 +83,70 @@ func expectNoAttachmentGoroutinesAtEnd(t *testing.T) {
 	})
 }
 
+// parentFrameLog records the gossip messages a node received from its
+// parent, down its WebSocket attachment, in arrival order. A message is
+// recorded once the node's cluster handler has returned for it, so a frame
+// that is in the log has been stored or dropped already. Messages that
+// arrived by HTTP gossip are not in it.
+type parentFrameLog struct {
+	mu       sync.Mutex
+	messages []gossip.Message
+}
+
+// dispatchTo returns the parent dispatch main installs (the cluster node's
+// handler), with the record added.
+func (log *parentFrameLog) dispatchTo(clusterNode *cluster.ClusterNode) func(*gossip.Message) {
+	return func(message *gossip.Message) {
+		_ = clusterNode.HandleGossipMessage(message)
+		log.mu.Lock()
+		log.messages = append(log.messages, *message)
+		log.mu.Unlock()
+	}
+}
+
+// putsFor returns the PUT messages received from the parent for key, in
+// arrival order, repeats included.
+func (log *parentFrameLog) putsFor(key string) []gossip.Message {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	var matching []gossip.Message
+	for _, message := range log.messages {
+		if message.Type == gossip.MessageTypePut && message.Key == key {
+			matching = append(matching, message)
+		}
+	}
+	return matching
+}
+
+// putCount is the number of PUT messages received from the parent, for any
+// key.
+func (log *parentFrameLog) putCount() int {
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	count := 0
+	for _, message := range log.messages {
+		if message.Type == gossip.MessageTypePut {
+			count++
+		}
+	}
+	return count
+}
+
+// waitForPutsFromParent waits until the log holds count PUT messages for
+// key and returns them.
+func waitForPutsFromParent(t *testing.T, receiverID string, log *parentFrameLog, key string, count int) []gossip.Message {
+	t.Helper()
+	var received []gossip.Message
+	waitUntil(t, fmt.Sprintf("%s to have handled %d PUT frame(s) for %s from its parent", receiverID, count, key), func() bool {
+		received = log.putsFor(key)
+		return len(received) >= count
+	})
+	if len(received) != count {
+		t.Fatalf("%s handled %d PUT frames for %s from its parent, want %d", receiverID, len(received), key, count)
+	}
+	return received
+}
+
 // matrixNode is one node with an HTTP listener: a substrate, or a node that
 // accepts no children.
 type matrixNode struct {
@@ -94,6 +158,9 @@ type matrixNode struct {
 	treeManager *tree.Manager
 	httpPort    int
 	baseURL     string
+	// fromParent records what the node received down its attachment, if it
+	// attaches to a substrate.
+	fromParent *parentFrameLog
 }
 
 func (target *matrixNode) seedAddress() string {
@@ -114,8 +181,15 @@ func newMatrixSecurityMiddleware() *node.SecurityMiddleware {
 // wires the tree manager as the cluster node's child broadcaster, and serves
 // the node's own HTTP server (newHTTPServer, so /v1/ws is the real handler).
 // treeOptions.Inbound decides whether it is a substrate. The node is stopped
-// in main's shutdown order when the test ends.
+// in main's shutdown order when the test ends. Its enclave is "default".
 func startMatrixNode(t *testing.T, nodeID string, bootstrapSeeds []string, treeOptions tree.Options) *matrixNode {
+	t.Helper()
+	return startMatrixNodeInEnclave(t, nodeID, "default", bootstrapSeeds, treeOptions)
+}
+
+// startMatrixNodeInEnclave is startMatrixNode for a node of the given
+// enclave.
+func startMatrixNodeInEnclave(t *testing.T, nodeID, enclave string, bootstrapSeeds []string, treeOptions tree.Options) *matrixNode {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -123,7 +197,7 @@ func startMatrixNode(t *testing.T, nodeID string, bootstrapSeeds []string, treeO
 	}
 	httpPort := listener.Addr().(*net.TCPAddr).Port
 
-	clusterNode := cluster.NewClusterNode(nodeID, "127.0.0.1", 0, httpPort, 3, 0, matrixWriteTimeout, "", "default")
+	clusterNode := cluster.NewClusterNode(nodeID, "127.0.0.1", 0, httpPort, 3, 0, matrixWriteTimeout, "", enclave)
 	clusterNode.SetInbound(treeOptions.Inbound == tree.InboundTrue)
 	clusterContext, cancelCluster := context.WithCancel(context.Background())
 	if err := clusterNode.Start(clusterContext, bootstrapSeeds); err != nil {
@@ -134,12 +208,14 @@ func startMatrixNode(t *testing.T, nodeID string, bootstrapSeeds []string, treeO
 	treeManager := tree.NewManager(
 		&gossip.Node{
 			ID: gossip.NodeID(nodeID), Address: "127.0.0.1", HTTPPort: httpPort,
-			Enclave: "default", Inbound: string(treeOptions.Inbound),
+			Enclave: enclave, Inbound: string(treeOptions.Inbound),
 		},
 		clusterPeerer{cn: clusterNode},
 		treeOptions,
 	)
 	clusterNode.SetChildBroadcaster(treeManager)
+	fromParent := &parentFrameLog{}
+	treeManager.SetParentDispatch(fromParent.dispatchTo(clusterNode))
 
 	securityMiddleware := newMatrixSecurityMiddleware()
 	server := &HTTPServer{
@@ -179,6 +255,7 @@ func startMatrixNode(t *testing.T, nodeID string, bootstrapSeeds []string, treeO
 		treeManager: treeManager,
 		httpPort:    httpPort,
 		baseURL:     "http://127.0.0.1:" + strconv.Itoa(httpPort),
+		fromParent:  fromParent,
 	}
 }
 
@@ -328,11 +405,21 @@ type matrixTransient struct {
 	clusterNode *cluster.ClusterNode
 	treeManager *tree.Manager
 	dialer      *recordingDialer
+	// fromParent records what came down the attachment.
+	fromParent *parentFrameLog
 }
 
+// startMatrixTransient starts a transient of the enclave "default".
 func startMatrixTransient(t *testing.T, nodeID string, seedAddresses []string, heartbeatInterval time.Duration) *matrixTransient {
 	t.Helper()
-	clusterNode := cluster.NewClusterNode(nodeID, "127.0.0.1", 0, 0, 1, 0, 5*time.Second, "", "default")
+	return startMatrixTransientInEnclave(t, nodeID, "default", seedAddresses, heartbeatInterval)
+}
+
+// startMatrixTransientInEnclave starts a transient that names enclave in
+// its hello.
+func startMatrixTransientInEnclave(t *testing.T, nodeID, enclave string, seedAddresses []string, heartbeatInterval time.Duration) *matrixTransient {
+	t.Helper()
+	clusterNode := cluster.NewClusterNode(nodeID, "127.0.0.1", 0, 0, 1, 0, 5*time.Second, "", enclave)
 	clusterContext, cancelCluster := context.WithCancel(context.Background())
 	if err := clusterNode.Start(clusterContext, nil); err != nil {
 		cancelCluster()
@@ -340,14 +427,13 @@ func startMatrixTransient(t *testing.T, nodeID string, seedAddresses []string, h
 	}
 	dialer := &recordingDialer{}
 	treeManager := tree.NewManager(
-		&gossip.Node{ID: gossip.NodeID(nodeID), Address: "127.0.0.1", Enclave: "default", Inbound: string(tree.InboundFalse)},
+		&gossip.Node{ID: gossip.NodeID(nodeID), Address: "127.0.0.1", Enclave: enclave, Inbound: string(tree.InboundFalse)},
 		clusterPeerer{cn: clusterNode},
 		tree.Options{Inbound: tree.InboundFalse, Dialer: dialer.dial, HeartbeatInterval: heartbeatInterval},
 	)
 	clusterNode.SetChildBroadcaster(treeManager)
-	treeManager.SetParentDispatch(func(message *gossip.Message) {
-		_ = clusterNode.HandleGossipMessage(message)
-	})
+	fromParent := &parentFrameLog{}
+	treeManager.SetParentDispatch(fromParent.dispatchTo(clusterNode))
 	seeds := append([]string(nil), seedAddresses...)
 	treeManager.SetSeedProvider(func() []string { return seeds })
 
@@ -359,7 +445,7 @@ func startMatrixTransient(t *testing.T, nodeID string, seedAddresses []string, h
 		clusterNode.Stop()
 		cancelCluster()
 	})
-	return &matrixTransient{nodeID: nodeID, clusterNode: clusterNode, treeManager: treeManager, dialer: dialer}
+	return &matrixTransient{nodeID: nodeID, clusterNode: clusterNode, treeManager: treeManager, dialer: dialer, fromParent: fromParent}
 }
 
 // attachTo attaches the transient to parent directly, without the attach
